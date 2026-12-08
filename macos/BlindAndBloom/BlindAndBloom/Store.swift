@@ -6,6 +6,15 @@ enum Tab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct ScorePopData: Equatable {
+    let id = UUID()
+    var chips: Double?
+    var mult: Double?
+    var score: Int
+    var label: String
+    var coins: Int
+}
+
 struct Toast: Identifiable {
     let id = UUID()
     var text: String
@@ -43,9 +52,10 @@ final class AppStore {
 
     // UI state
     var tab: Tab = .table
-    var selectedCard: Int?
+    /// Cards picked in the hand. Several can be played or returned together.
+    var selectedCards: Set<Int> = []
     var lastPlay: Play?
-    var scorePop: CompleteResult?
+    var scorePop: ScorePopData?
     var toast: Toast?
     var measuring: TaskItem?
 
@@ -246,8 +256,58 @@ final class AppStore {
     func returnCard(_ id: Int) async {
         await run {
             try await self.api.call("POST", "/hand/\(id)/return")
-            if self.selectedCard == id { self.selectedCard = nil }
+            self.selectedCards.remove(id)
             await self.refreshCore()
+        }
+    }
+
+    func toggleSelected(_ id: Int) {
+        if selectedCards.contains(id) { selectedCards.remove(id) } else { selectedCards.insert(id) }
+    }
+
+    /// Selected cards that are still open, in hand order.
+    var selectedOpen: [TaskItem] { openHand.filter { selectedCards.contains($0.id) } }
+
+    func selectAll() { selectedCards = Set(openHand.map(\.id)) }
+
+    func returnSelected() async {
+        let cards = selectedOpen
+        guard !cards.isEmpty else { return }
+        await run {
+            for t in cards {
+                try await self.api.call("POST", "/hand/\(t.id)/return")
+                self.selectedCards.remove(t.id)
+            }
+            await self.refreshCore()
+            if cards.count > 1 { self.toast = Toast(text: "Returned \(cards.count) cards to the queue") }
+        }
+    }
+
+    /// Plays every selected card, left to right, as one hand. Cards that record a goal
+    /// measurement are skipped here and asked for one at a time afterwards.
+    func playSelected() async {
+        let cards = selectedOpen
+        if cards.count == 1 { await play(cards[0]); return }
+        let plain = cards.filter { !$0.needsMeasurement }
+        var results: [CompleteResult] = []
+        for t in plain {
+            do {
+                results.append(try await complete(t, value: nil))
+                selectedCards.remove(t.id)
+            } catch {
+                show(error)
+                break
+            }
+        }
+        if !results.isEmpty {
+            let pop = ScorePopData(chips: nil, mult: nil,
+                                   score: results.reduce(0) { $0 + $1.play.score },
+                                   label: results.count == 1 ? results[0].play.label : "\(results.count) cards",
+                                   coins: results.reduce(0) { $0 + $1.play.coins })
+            await finishPlays(results, pop: pop)
+        }
+        if let m = cards.first(where: { $0.needsMeasurement && selectedCards.contains($0.id) }) {
+            measuring = m
         }
     }
 
@@ -257,26 +317,41 @@ final class AppStore {
             return
         }
         do {
-            var body: [String: Any] = [:]
-            if let value { body["value"] = value }
-            let r: CompleteResult = try await api.send("POST", "/tasks/\(task.id)/complete", body: body)
-            lastPlay = r.play
-            selectedCard = nil
-            withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) { scorePop = r }
-            var notes: [String] = []
-            if r.blind.justBeaten == true { notes.append("Blind beaten! +$\(r.blind.reward)") }
-            if let pc = r.projectCleared { notes.append("Cleared \(pc.title ?? "project"): +$\(pc.reward)") }
-            for b in r.newBadges ?? [] { notes.append("Badge: \(b.name)") }
-            if !notes.isEmpty { toast = Toast(text: notes.joined(separator: " · ")) }
-            await refreshCore()
-            history = (try? await api.get("/score/history?days=60")) ?? history
-            if !(r.newBadges ?? []).isEmpty { badges = (try? await api.get("/badges")) ?? badges }
-            evaluateUnlocks()
-            try? await Task.sleep(for: .seconds(1.8))
-            withAnimation(.easeOut(duration: 0.3)) { if scorePop?.play.id == r.play.id { scorePop = nil } }
+            let r = try await complete(task, value: value)
+            selectedCards.remove(task.id)
+            let pop = ScorePopData(chips: r.play.chips, mult: r.play.mult, score: r.play.score,
+                                   label: r.play.label, coins: r.play.coins)
+            await finishPlays([r], pop: pop)
+            // A measured card picked with others: ask for the next one.
+            if let m = selectedOpen.first(where: { $0.needsMeasurement && $0.id != task.id }) { measuring = m }
         } catch {
             show(error)
         }
+    }
+
+    private func complete(_ task: TaskItem, value: Double?) async throws -> CompleteResult {
+        var body: [String: Any] = [:]
+        if let value { body["value"] = value }
+        let r: CompleteResult = try await api.send("POST", "/tasks/\(task.id)/complete", body: body)
+        lastPlay = r.play
+        return r
+    }
+
+    private func finishPlays(_ results: [CompleteResult], pop: ScorePopData) async {
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) { scorePop = pop }
+        var notes: [String] = []
+        if let b = results.first(where: { $0.blind.justBeaten == true })?.blind { notes.append("Blind beaten! +$\(b.reward)") }
+        for r in results {
+            if let pc = r.projectCleared { notes.append("Cleared \(pc.title ?? "project"): +$\(pc.reward)") }
+            for b in r.newBadges ?? [] { notes.append("Badge: \(b.name)") }
+        }
+        if !notes.isEmpty { toast = Toast(text: notes.joined(separator: " · ")) }
+        await refreshCore()
+        history = (try? await api.get("/score/history?days=60")) ?? history
+        if results.contains(where: { !($0.newBadges ?? []).isEmpty }) { badges = (try? await api.get("/badges")) ?? badges }
+        evaluateUnlocks()
+        try? await Task.sleep(for: .seconds(1.8))
+        withAnimation(.easeOut(duration: 0.3)) { if scorePop?.id == pop.id { scorePop = nil } }
     }
 
     func reopen(_ taskId: Int) async {
