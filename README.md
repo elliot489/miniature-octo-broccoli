@@ -42,4 +42,6 @@ cargo test     # scoring engine + service-layer scenarios (pull-ups goal, blinds
 
 Layout: `src/scoring.rs` (pure engine), `src/svc.rs` (domain logic), `src/api.rs` (JSON), `src/web.rs` (htmx pages), `migrations/` (versioned with `PRAGMA user_version`; never edit an applied one, add the next), `seed/jokers.json` (joker catalogue, re-seeded on start), `GUIDE.md` (served to Claude).
 
-Not built yet: MCP wrapper, the SwiftUI client, HTTPS (Tailscale already encrypts traffic; `tailscale serve` can add TLS).
+Native macOS client: `macos/` (SwiftUI, see `macos/README.md`).
+
+Not built yet: MCP wrapper, an iOS client, HTTPS (Tailscale already encrypts traffic; `tailscale serve` can add TLS).

@@ -1,0 +1,437 @@
+import SwiftUI
+import Observation
+
+enum Tab: String, CaseIterable, Identifiable {
+    case table = "Table", plan = "Plan", shop = "Shop", you = "You"
+    var id: String { rawValue }
+}
+
+struct Toast: Identifiable {
+    let id = UUID()
+    var text: String
+    var isError = false
+    var undo: (() async -> Void)? = nil
+}
+
+/// Features revealed progressively (see the UX review's discovery plan). Goals are open from the
+/// start. Once a feature opens it stays open.
+enum Feature: String, CaseIterable {
+    case scoring, shop, projects, stats, badges
+}
+
+@Observable
+@MainActor
+final class AppStore {
+    // Connection
+    var baseURL: String { didSet { UserDefaults.standard.set(baseURL, forKey: "baseURL") } }
+    var apiKey: String
+    var connected = false
+    var connectionError: String?
+    var loading = false
+    var attempted = false
+
+    // Data
+    var today: TodayView?
+    var queue: [TaskItem] = []
+    var goals: [Goal] = []
+    var projects: [Project] = []
+    var shop: ShopState?
+    var radar: Radar?
+    var badges: [Badge] = []
+    var history: [HistoryDay] = []
+    var areas: [Area] = []
+
+    // UI state
+    var tab: Tab = .table
+    var selectedCard: Int?
+    var lastPlay: Play?
+    var scorePop: CompleteResult?
+    var toast: Toast?
+    var measuring: TaskItem?
+
+    // Theme
+    var themeChoice: ThemeID { didSet { UserDefaults.standard.set(themeChoice.rawValue, forKey: "theme") } }
+    var autoDayNight: Bool { didSet { UserDefaults.standard.set(autoDayNight, forKey: "autoDayNight") } }
+    var clock = Date()
+
+    // Progressive discovery
+    var unlocked: Set<Feature>
+    var showEverything: Bool { didSet { UserDefaults.standard.set(showEverything, forKey: "showEverything") } }
+    var firstPlayDate: Date?
+
+    private var api: APIClient
+
+    init() {
+        let d = UserDefaults.standard
+        let url = d.string(forKey: "baseURL") ?? "http://127.0.0.1:8787"
+        let key = Keychain.read() ?? ""
+        baseURL = url
+        apiKey = key
+        api = APIClient(baseURL: url, key: key)
+        themeChoice = ThemeID(rawValue: d.string(forKey: "theme") ?? "") ?? .felt
+        autoDayNight = d.bool(forKey: "autoDayNight")
+        showEverything = d.bool(forKey: "showEverything")
+        unlocked = Set((d.stringArray(forKey: "unlocked") ?? []).compactMap(Feature.init(rawValue:)))
+    }
+
+    var theme: Theme {
+        if autoDayNight {
+            let h = Calendar.current.component(.hour, from: clock)
+            return (7..<19).contains(h) ? .day : .nights
+        }
+        return Theme.named(themeChoice)
+    }
+
+    func isOpen(_ f: Feature) -> Bool { showEverything || unlocked.contains(f) }
+
+    var hasKey: Bool { !apiKey.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    // MARK: - Connection
+
+    func saveConnection(url: String, key: String) async {
+        baseURL = url
+        apiKey = key
+        Keychain.write(key)
+        api = APIClient(baseURL: url, key: key)
+        await refreshAll()
+    }
+
+    func refreshAll() async {
+        guard hasKey else { connected = false; return }
+        loading = true
+        defer { loading = false; attempted = true }
+        do {
+            async let t: TodayView = api.get("/today")
+            async let q: [TaskItem] = api.get("/queue")
+            async let g: [Goal] = api.get("/goals")
+            async let p: [Project] = api.get("/projects")
+            async let h: [HistoryDay] = api.get("/score/history?days=60")
+            async let b: [Badge] = api.get("/badges")
+            async let a: [Area] = api.get("/areas")
+            today = try await t
+            queue = try await q
+            goals = try await g
+            projects = try await p
+            history = try await h
+            badges = try await b
+            areas = try await a
+            connected = true
+            connectionError = nil
+            evaluateUnlocks()
+        } catch {
+            connected = false
+            connectionError = error.localizedDescription
+            if today != nil { show(error) }
+        }
+    }
+
+    func refreshShop() async {
+        await run { self.shop = try await self.api.get("/shop") }
+    }
+
+    func refreshRadar() async {
+        await run { self.radar = try await self.api.get("/stats/radar?days=30") }
+    }
+
+    private func refreshCore() async {
+        do {
+            async let t: TodayView = api.get("/today")
+            async let q: [TaskItem] = api.get("/queue")
+            async let p: [Project] = api.get("/projects")
+            async let g: [Goal] = api.get("/goals")
+            today = try await t
+            queue = try await q
+            projects = try await p
+            goals = try await g
+            evaluateUnlocks()
+        } catch {
+            show(error)
+        }
+    }
+
+    // MARK: - Unlocks
+
+    func evaluateUnlocks() {
+        var u = unlocked
+        let plays = (today?.score.plays.count ?? 0) + history.reduce(0) { $0 + $1.plays }
+        if plays > 0 { u.insert(.scoring) }
+        let anyBeaten = history.contains { $0.beaten != 0 } || (today?.score.blind.beaten ?? false)
+        if anyBeaten || !(today?.jokers.isEmpty ?? true) { u.insert(.shop) }
+        let bigTask = queue.contains { ($0.children ?? 0) >= 3 }
+        if !projects.isEmpty || queue.count >= 10 || bigTask { u.insert(.projects) }
+        firstPlayDate = history.filter { $0.plays > 0 }.compactMap { Dates.parse($0.date) }.min()
+        if let first = firstPlayDate,
+           let days = Calendar.current.dateComponents([.day], from: first, to: Date()).day, days >= 6 {
+            u.insert(.stats)
+        }
+        if badges.contains(where: { $0.earned == true }) { u.insert(.badges) }
+        if u != unlocked {
+            unlocked = u
+            UserDefaults.standard.set(u.map(\.rawValue), forKey: "unlocked")
+        }
+    }
+
+    /// One quiet line about the next feature to open, or nil when everything is open.
+    var nextUnlockHint: (lead: String, rest: String)? {
+        if !isOpen(.scoring) { return ("Play a card", " to see how it scores.") }
+        if !isOpen(.shop) {
+            let left = max(0, (today?.score.blind.target ?? 0) - (today?.score.total ?? 0))
+            return ("The Shop opens", " when you beat a blind. \(left) to go today.")
+        }
+        if !isOpen(.projects) { return ("Projects open", " when your queue holds 10 cards (now \(queue.count)).") }
+        if !isOpen(.stats) {
+            let days: Int
+            if let f = firstPlayDate {
+                days = max(1, 6 - (Calendar.current.dateComponents([.day], from: f, to: Date()).day ?? 0))
+            } else { days = 7 }
+            return ("Stats open in \(days) day\(days == 1 ? "" : "s").", " A week of play gives the radar something to show.")
+        }
+        if !isOpen(.badges) { return ("Badges appear", " in You when you earn the first one.") }
+        return nil
+    }
+
+    // MARK: - Helpers
+
+    func show(_ error: Error) {
+        toast = Toast(text: error.localizedDescription, isError: true)
+    }
+
+    func run(_ op: @escaping () async throws -> Void) async {
+        do { try await op() } catch { show(error) }
+    }
+
+    var openHand: [TaskItem] { (today?.hand ?? []).filter { !$0.isDone } }
+    var queueCount: Int { queue.filter { $0.ready ?? true }.count }
+
+    // MARK: - Tasks
+
+    func addTask(title: String, effort: Int, area: String?, dueDate: Date? = nil, goalId: Int? = nil, top: Bool = false) async -> Bool {
+        var body: [String: Any] = ["title": title, "effort": effort]
+        if let area, !area.isEmpty { body["area"] = area }
+        if let dueDate { body["due_date"] = Dates.string(dueDate) }
+        if let goalId { body["goal_id"] = goalId }
+        if top { body["position"] = "top" }
+        do {
+            try await api.call("POST", "/tasks", body: body)
+            await refreshCore()
+            return true
+        } catch {
+            show(error)
+            return false
+        }
+    }
+
+    func patchTask(_ id: Int, _ body: [String: Any]) async {
+        await run {
+            try await self.api.call("PATCH", "/tasks/\(id)", body: body)
+            await self.refreshCore()
+        }
+    }
+
+    func draw() async {
+        await run {
+            try await self.api.call("POST", "/hand/draw", body: [:])
+            await self.refreshCore()
+        }
+    }
+
+    func drawTask(_ id: Int) async {
+        await run {
+            try await self.api.call("POST", "/hand/draw", body: ["task_ids": [id], "force": true])
+            await self.refreshCore()
+            self.toast = Toast(text: "Added to today's hand")
+        }
+    }
+
+    func returnCard(_ id: Int) async {
+        await run {
+            try await self.api.call("POST", "/hand/\(id)/return")
+            if self.selectedCard == id { self.selectedCard = nil }
+            await self.refreshCore()
+        }
+    }
+
+    func play(_ task: TaskItem, value: Double? = nil) async {
+        if task.needsMeasurement && value == nil {
+            measuring = task
+            return
+        }
+        do {
+            var body: [String: Any] = [:]
+            if let value { body["value"] = value }
+            let r: CompleteResult = try await api.send("POST", "/tasks/\(task.id)/complete", body: body)
+            lastPlay = r.play
+            selectedCard = nil
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) { scorePop = r }
+            var notes: [String] = []
+            if r.blind.justBeaten == true { notes.append("Blind beaten! +$\(r.blind.reward)") }
+            if let pc = r.projectCleared { notes.append("Cleared \(pc.title ?? "project"): +$\(pc.reward)") }
+            for b in r.newBadges ?? [] { notes.append("Badge: \(b.name)") }
+            if !notes.isEmpty { toast = Toast(text: notes.joined(separator: " · ")) }
+            await refreshCore()
+            history = (try? await api.get("/score/history?days=60")) ?? history
+            if !(r.newBadges ?? []).isEmpty { badges = (try? await api.get("/badges")) ?? badges }
+            evaluateUnlocks()
+            try? await Task.sleep(for: .seconds(1.8))
+            withAnimation(.easeOut(duration: 0.3)) { if scorePop?.play.id == r.play.id { scorePop = nil } }
+        } catch {
+            show(error)
+        }
+    }
+
+    func reopen(_ taskId: Int) async {
+        await run {
+            try await self.api.call("POST", "/tasks/\(taskId)/reopen")
+            await self.refreshCore()
+            self.toast = Toast(text: "Undone. Coins refunded.")
+        }
+    }
+
+    func moveToTop(_ id: Int) async {
+        await run {
+            try await self.api.call("POST", "/queue/move", body: ["id": id, "position": "top"])
+            await self.refreshCore()
+        }
+    }
+
+    func reorderQueue(_ ids: [Int]) async {
+        await run {
+            try await self.api.call("POST", "/queue/reorder", body: ["ids": ids])
+            self.queue = try await self.api.get("/queue")
+        }
+    }
+
+    func drop(_ task: TaskItem) async {
+        await run { [weak self] in
+            guard let self else { return }
+            try await self.api.call("POST", "/tasks/\(task.id)/drop")
+            await self.refreshCore()
+            self.toast = Toast(text: "Dropped \u{201C}\(task.title)\u{201D}", undo: { [weak self] in
+                await self?.restore(task.id)
+            })
+        }
+    }
+
+    func restore(_ id: Int) async {
+        await run {
+            try await self.api.call("POST", "/tasks/\(id)/restore")
+            await self.refreshCore()
+        }
+    }
+
+    func split(_ id: Int, titles: [String]) async {
+        await run {
+            try await self.api.call("POST", "/tasks/\(id)/split", body: ["titles": titles])
+            await self.refreshCore()
+        }
+    }
+
+    // MARK: - Projects
+
+    func createProject(title: String, area: String?, due: Date?, inOrder: Bool, effort: Int, steps: [String]) async -> String? {
+        var body: [String: Any] = ["title": title, "in_order": inOrder, "effort": effort, "steps": steps]
+        if let area, !area.isEmpty { body["area"] = area }
+        if let due { body["due_date"] = Dates.string(due) }
+        do {
+            try await api.call("POST", "/projects", body: body)
+            await refreshCore()
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    func addSteps(_ projectId: Int, steps: [String]) async {
+        await run {
+            try await self.api.call("POST", "/projects/\(projectId)/steps", body: ["steps": steps])
+            await self.refreshCore()
+        }
+    }
+
+    func reorderSteps(_ projectId: Int, ids: [Int]) async {
+        await run {
+            try await self.api.call("POST", "/projects/\(projectId)/steps/reorder", body: ["ids": ids])
+            await self.refreshCore()
+        }
+    }
+
+    func setProjectStatus(_ projectId: Int, _ status: String) async {
+        await run {
+            try await self.api.call("PATCH", "/projects/\(projectId)", body: ["status": status])
+            await self.refreshCore()
+        }
+    }
+
+    // MARK: - Goals
+
+    func createGoal(title: String, weeks: Int, area: String?, metric: (name: String, unit: String, target: Double?)?, tests: Bool, tasks: [String]) async -> String? {
+        var body: [String: Any] = ["title": title, "weeks": weeks]
+        if let area, !area.isEmpty { body["area"] = area }
+        if let m = metric {
+            body["metric_name"] = m.name
+            if !m.unit.isEmpty { body["metric_unit"] = m.unit }
+            if let t = m.target { body["target_value"] = t }
+            body["tests"] = tests
+        }
+        if !tasks.isEmpty { body["tasks"] = tasks }
+        do {
+            try await api.call("POST", "/goals/template", body: body)
+            await refreshCore()
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    func patchGoal(_ id: Int, _ body: [String: Any]) async {
+        await run {
+            try await self.api.call("PATCH", "/goals/\(id)", body: body)
+            await self.refreshCore()
+        }
+    }
+
+    func logMeasurement(_ goalId: Int, value: Double, label: String) async {
+        await run {
+            var body: [String: Any] = ["value": value]
+            if !label.isEmpty { body["label"] = label }
+            try await self.api.call("POST", "/goals/\(goalId)/measurements", body: body)
+            await self.refreshCore()
+        }
+    }
+
+    // MARK: - Shop and jokers
+
+    func buy(_ slot: Int) async {
+        await run {
+            try await self.api.call("POST", "/shop/buy", body: ["slot": slot])
+            self.shop = try await self.api.get("/shop")
+            await self.refreshCore()
+        }
+    }
+
+    func sell(_ slot: Int) async {
+        await run {
+            try await self.api.call("POST", "/shop/sell", body: ["slot": slot])
+            self.shop = try await self.api.get("/shop")
+            await self.refreshCore()
+        }
+    }
+
+    func reroll() async {
+        await run {
+            try await self.api.call("POST", "/shop/reroll")
+            self.shop = try await self.api.get("/shop")
+        }
+    }
+
+    func reorderJokers(_ ids: [String]) async {
+        await run {
+            try await self.api.call("POST", "/jokers/reorder", body: ["order": ids])
+            self.shop = try await self.api.get("/shop")
+            await self.refreshCore()
+        }
+    }
+
+    func setHandSize(_ n: Int) async {
+        await run {
+            try await self.api.call("POST", "/settings", body: ["hand_size": n])
+            await self.refreshCore()
+        }
+    }
+}
