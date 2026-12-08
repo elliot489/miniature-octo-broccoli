@@ -122,44 +122,75 @@ struct PlayingCard: View {
 
     var body: some View {
         let s = width / 212
+        let inks = Wrappers.inks(task.enhancement, theme)
+        let shape = RoundedRectangle(cornerRadius: 16 * s)
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4 * s) {
-                    Text("\(task.baseChips)").font(theme.display(34 * s)).foregroundStyle(theme.chips)
-                    Text("CHIPS").font(.system(size: max(9, 11 * s), weight: .medium)).tracking(0.9).foregroundStyle(theme.muted)
+                    Text("\(task.baseChips)").font(theme.display(34 * s)).foregroundStyle(inks.chips)
+                    Text(task.enhancement == "bonus" ? "CHIPS +30" : "CHIPS").font(.system(size: max(9, 11 * s), weight: .medium)).tracking(0.9).foregroundStyle(inks.muted)
                 }
                 Spacer()
-                if let a = task.area {
-                    Text(a).font(.system(size: max(10, 12 * s))).foregroundStyle(theme.muted)
+                VStack(alignment: .trailing, spacing: 4 * s) {
+                    if let e = task.enhancement {
+                        ArtImage(image: Art.icon(e, theme)).frame(width: 26 * s, height: 26 * s)
+                            .help("\(Wrappers.enhancementName(e)): \(Wrappers.enhancementRule(e))")
+                    }
+                    if let a = task.area {
+                        Text(a).font(.system(size: max(10, 12 * s))).foregroundStyle(inks.muted)
+                    }
                 }
+                .padding(.trailing, task.enhancement == "bonus" ? 10 * s : 0)
             }
             Spacer(minLength: 8)
+            if task.hasSets {
+                VStack(alignment: .leading, spacing: 5 * s) {
+                    Text("SET \(task.nextSet) OF \(task.sets)" + (task.enhancement == "steel" ? " · +\(task.nextSet) MULT" : ""))
+                        .font(.system(size: max(8, 10 * s), weight: .bold)).tracking(1).foregroundStyle(inks.muted)
+                    SetPips(done: task.setsDone ?? 0, total: task.sets, ink: inks.ink, size: 11 * s)
+                }
+                .padding(.bottom, 10 * s)
+            }
             Text(task.title)
                 .font(theme.heading(22 * s))
-                .foregroundStyle(theme.cardInk)
+                .foregroundStyle(inks.ink)
                 .lineLimit(4)
                 .minimumScaleFactor(0.7)
                 .fixedSize(horizontal: false, vertical: true)
             if let sub = subtitle {
-                Text(sub).font(.system(size: max(10, 12 * s))).foregroundStyle(theme.muted).padding(.top, 6).lineLimit(2)
+                Text(sub).font(.system(size: max(10, 12 * s))).foregroundStyle(inks.muted).padding(.top, 6).lineLimit(2)
+            }
+            if let e = task.enhancement {
+                WrapperStrip(key: e, text: "\(Wrappers.enhancementName(e)) · \(Wrappers.enhancementBuff(e))", scale: s).padding(.top, 10 * s)
+            } else if let e = task.edition {
+                WrapperStrip(key: e, text: "\(Wrappers.enhancementName(e)) · \(Wrappers.editionBuff(e))", scale: s).padding(.top, 10 * s)
             }
         }
         .padding(18 * s)
         .frame(width: width, height: width * 1.38)
         .background(
-            RoundedRectangle(cornerRadius: 16 * s)
-                .fill(LinearGradient(colors: [theme.paper1, theme.paper2], startPoint: .top, endPoint: .bottom))
+            CardFace(enhancement: task.enhancement, radius: 16 * s)
                 .shadow(color: .black.opacity(0.45), radius: 18, y: 16)
         )
+        .overlay(EditionOverlay(edition: task.edition == "ghost" ? nil : task.edition, radius: 16 * s))
+        .colorInvertIf(task.edition == "ghost")
+        .overlay(EditionOverlay(edition: task.edition == "ghost" ? "ghost" : nil, radius: 16 * s))
         .overlay(
-            RoundedRectangle(cornerRadius: 16 * s)
-                .strokeBorder(selected ? theme.accent : Color.black.opacity(0.06), lineWidth: selected ? 3 : 1)
+            shape.strokeBorder(selected ? theme.accent : Color.black.opacity(0.06), lineWidth: selected ? 3 : 1)
         )
+        .help(helpText)
         .offset(y: selected ? -34 : (hover ? -10 : 0))
         .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityHint("Click to select, double-click to play")
+    }
+
+    var helpText: String {
+        var parts: [String] = []
+        if let e = task.enhancement { parts.append("\(Wrappers.enhancementName(e)): \(Wrappers.enhancementRule(e))") }
+        if let e = task.edition { parts.append("\(Wrappers.enhancementName(e)) edition: \(Wrappers.editionBuff(e))") }
+        return parts.joined(separator: "\n")
     }
 }
 
@@ -274,34 +305,52 @@ struct JokerCard: View {
     var rarityColor: Color {
         switch joker.rarity {
         case "uncommon": return Color(hex: "#3fae6a")
-        case "rare": return Color(hex: "#e0533d")
-        case "legendary": return Color(hex: "#9b59d0")
+        case "rare": return theme.mult
+        case "legendary": return theme.gold
         default: return theme.chips
         }
     }
 
     var body: some View {
         let s = width / 130
-        VStack(alignment: .leading, spacing: 0) {
-            Text(joker.name).font(theme.heading(17 * s)).lineLimit(2).minimumScaleFactor(0.7)
-            Text(String(joker.name.prefix(1)))
-                .font(theme.display(44 * s))
-                .foregroundStyle(rarityColor)
+        let shape = RoundedRectangle(cornerRadius: 14 * s)
+        VStack(spacing: 0) {
+            ArtImage(image: Art.joker(joker.id, theme))
+                .padding(6 * s)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(RoundedRectangle(cornerRadius: 8).fill(theme.paper2.opacity(0.9)))
-                .padding(.vertical, 8 * s)
-            Text(joker.description).font(.system(size: max(9, 11 * s))).foregroundStyle(theme.muted).lineLimit(3)
-                .minimumScaleFactor(0.8)
+                .background(RoundedRectangle(cornerRadius: 8 * s).fill(theme.paper2.opacity(0.9))
+                    .overlay(RoundedRectangle(cornerRadius: 8 * s).fill(rarityColor.opacity(0.10))))
+            Text(joker.name).font(theme.heading(15 * s)).lineLimit(1).minimumScaleFactor(0.6)
+                .padding(.top, 6 * s)
+            Text(joker.description).font(.system(size: max(8, 10 * s))).foregroundStyle(theme.muted)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.75)
                 .fixedSize(horizontal: false, vertical: true)
-                .layoutPriority(1)
+                .padding(.top, 2 * s)
+            if let e = joker.edition {
+                WrapperStrip(key: e, text: "\(Wrappers.enhancementName(e)) · \(Wrappers.editionBuff(e))", scale: s * 0.8)
+                    .padding(.top, 4 * s)
+            }
         }
         .foregroundStyle(theme.cardInk)
-        .padding(12 * s)
+        .padding(8 * s)
         .frame(width: width, height: width * 1.35)
-        .background(RoundedRectangle(cornerRadius: 14 * s)
+        .background(shape
             .fill(LinearGradient(colors: [theme.paper1, theme.paper2], startPoint: .top, endPoint: .bottom))
             .shadow(color: .black.opacity(0.5), radius: 12, y: 10))
-        .help("\(joker.name) (\(joker.rarity)): \(joker.description)")
+        .overlay(shape.inset(by: 3 * s).stroke(rarityColor, lineWidth: 1.5))
+        .overlay(EditionOverlay(edition: joker.edition == "ghost" ? nil : joker.edition, radius: 14 * s))
+        .colorInvertIf(joker.edition == "ghost")
+        .overlay(EditionOverlay(edition: joker.edition == "ghost" ? "ghost" : nil, radius: 14 * s))
+        .help("\(joker.name) (\(joker.rarity)): \(joker.description)" + (joker.edition.map { " · \(Wrappers.enhancementName($0)): \(Wrappers.editionBuff($0))" } ?? ""))
+    }
+}
+
+extension View {
+    /// Ghost edition: the card's colours invert.
+    @ViewBuilder func colorInvertIf(_ on: Bool) -> some View {
+        if on { self.colorInvert() } else { self }
     }
 }
 
@@ -332,15 +381,19 @@ struct TableSidePanel: View {
             let goals = store.goals.filter { $0.status == "active" }
             if !goals.isEmpty {
                 Label2("Goals").padding(.top, active.isEmpty || !store.isOpen(.projects) ? 0 : 26).padding(.bottom, 4)
-                ForEach(goals.prefix(3)) { g in
+                ForEach(goals.sorted { ($0.isHabit ? 0 : 1) < ($1.isHabit ? 0 : 1) }.prefix(4)) { g in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(g.title).font(.system(size: 14)).lineLimit(1)
                             Spacer()
                             Text(g.daysLeft.map { "\($0)d left" } ?? "").font(.system(size: 14)).foregroundStyle(theme.dim)
                         }
-                        ProgressBar(value: Double(g.progress?.tasksDone ?? 0) / Double(max(1, g.progress?.tasksTotal ?? 0)),
-                                    color: theme.gold)
+                        if let h = g.habit {
+                            HabitRow(goal: g, habit: h, compact: true)
+                        } else {
+                            ProgressBar(value: Double(g.progress?.tasksDone ?? 0) / Double(max(1, g.progress?.tasksTotal ?? 0)),
+                                        color: theme.gold)
+                        }
                     }
                     .padding(.top, 10)
                     .contentShape(Rectangle())

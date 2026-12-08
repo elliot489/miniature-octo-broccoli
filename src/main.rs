@@ -9,12 +9,16 @@ use std::sync::{Arc, Mutex};
 
 pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
+    /// Set on the demo table: its database file (so it can be reset) and the real state,
+    /// whose database holds the API keys.
+    pub demo_path: Option<String>,
+    pub keys: Option<Arc<AppState>>,
 }
 pub type Shared = Arc<AppState>;
 
 fn usage() -> ! {
     eprintln!(
-        "balatro-todo\n\n  serve                          run the server\n  key create --name N [--scope read|write]\n  key list\n  key revoke ID\n\nEnv: BT_DB (default balatro.db), BT_BIND (default 127.0.0.1:8787; the web UI has no login, so keep it on localhost)"
+        "balatro-todo\n\n  serve                          run the server\n  key create --name N [--scope read|write]\n  key list\n  key revoke ID\n\nEnv: BT_DB (default balatro.db), BT_DEMO_DB (default: BT_DB with -demo before .db), BT_BIND (default 127.0.0.1:8787; the web UI has no login, so keep it on localhost)"
     );
     std::process::exit(2)
 }
@@ -51,10 +55,16 @@ async fn main() {
         }
         Some("serve") | None => {
             let bind = std::env::var("BT_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into());
-            let state = Arc::new(AppState { db: Mutex::new(conn) });
-            let app = api::router(state.clone()).merge(web::router(state));
+            let demo_path = std::env::var("BT_DEMO_DB").unwrap_or_else(|_| match dbp.strip_suffix(".db") {
+                Some(stem) => format!("{stem}-demo.db"),
+                None => format!("{dbp}-demo"),
+            });
+            let demo_conn = db::open_demo(&demo_path).expect("open demo database");
+            let state = Arc::new(AppState { db: Mutex::new(conn), demo_path: None, keys: None });
+            let demo = Arc::new(AppState { db: Mutex::new(demo_conn), demo_path: Some(demo_path.clone()), keys: Some(state.clone()) });
+            let app = api::router(state.clone(), demo).merge(web::router(state));
             let listener = tokio::net::TcpListener::bind(&bind).await.unwrap_or_else(|e| panic!("bind {bind}: {e}"));
-            println!("listening on http://{bind}  (db: {dbp})");
+            println!("listening on http://{bind}  (db: {dbp}, demo: {demo_path})");
             axum::serve(listener, app).await.unwrap();
         }
         _ => usage(),

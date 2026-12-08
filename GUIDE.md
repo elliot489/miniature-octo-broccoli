@@ -18,7 +18,25 @@ Dates are `YYYY-MM-DD`. `GET /openapi.json` lists every route.
   A goal completes when its last open task is completed on or after its end date, or via `PATCH /goals/{id} {"status":"completed"}`. Tasks can be **anchored** to a goal edge:
   `"anchor": {"goal_id": 3, "edge": "end", "offset_days": 0}`. When the goal's dates change, anchored tasks move too.
 - **Scoring**: completing a task scores `chips x mult`. Jokers fire left to right and change both.
-  Beat the daily blind (a target score) for bonus coins. Coins buy jokers in the shop.
+  Beat the daily blind (a target score) for bonus coins. Coins buy jokers and booster packs in the shop.
+- **Sets**: a task can be done in sets (`"sets": 5` on create or PATCH, 1-20). Each `complete` logs one set and scores
+  it; the card stays queued and in the hand until the last set, which completes it. The response has `set: {done, total}`.
+- **Wrappers**: a task can carry one `enhancement` (steel, gold, glass, stone, lucky, wild, bonus, heat) and one `edition`
+  (foil, holo, prism, ghost); jokers can carry an edition too. Steel: +N Mult on set N, needs sets, +$1 if every set lands
+  the same day. Gold +$2. Glass x2 Mult, needs a due date, shatters if played late. Stone flat 50 Chips, no jokers.
+  Lucky 1/4 +10 Mult, 1/8 +$5. Wild counts as every area. Bonus +30 Chips. Heat +4 Mult +1 per blind-streak day (max +8).
+  Foil +50 Chips, Holo +10 Mult, Prism x1.5 Mult, Ghost takes no hand slot (task) or joker slot (joker).
+  Order: area level, enhancement, edition, jokers (each joker's edition after it), Double Shift.
+- **Booster packs**: `GET /shop` has `packs` (2 per restock) and `open_pack`. `POST /shop/packs/buy {"slot":0}` opens one;
+  `POST /shop/pack/choose {"index":1,"task_id":42}` takes a card (tools, Echo and Let Go need `task_id`, Echo also
+  `source_id`); `POST /shop/pack/skip` closes it. Kinds: jester (jokers), tuneup (tools that enhance a task), almanac
+  (area levels: +10 Chips +1 Mult per level), wrapped (your tasks pre-wrapped), afterhours (after 21:00: Ghost, Echo,
+  Let Go, Double Shift). Sizes: normal $4 pick 1 of 3, jumbo $6 1 of 5, mega $8 2 of 5 (jester shows one fewer).
+- **Habit goals**: a goal with `"cadence": "daily"|"weekly"` and `"cadence_target": n` tracks a habit ("run 2x a week",
+  "an apple every day"). `POST /goals/{id}/checkin` ticks it off for today and scores like a card (effort `habit_effort`);
+  `POST /goals/{id}/checkin/undo` takes back today's latest. Goals then carry `habit: {count, target, done, streak, last7, can_check_in}`.
+- **Demo table**: the same API under `/api/v1/demo/...`, on its own database (`BT_DEMO_DB`, default `balatro-demo.db`)
+  with limitless money. `POST /api/v1/demo/deal {"count":12}` deals random tasks; `POST /api/v1/demo/reset` wipes it.
 
 ## Common recipes
 Create a project with steps (worked in order):
@@ -29,6 +47,9 @@ Complete a step like any task: `POST /tasks/{step_id}/complete {}`; the response
 `GET /projects/{id}` shows the steps in order and `next_step`.
 
 Split one task into subtasks: `POST /tasks/{id}/split {"titles":["Measure","Order units","Fit worktop"]}`.
+
+A habit: `POST /goals/template {"title":"Run twice a week","weeks":12,"area":"Health","cadence":"weekly","cadence_target":2}`,
+then `POST /goals/{id}/checkin` each time you run.
 
 A goal that is not about a number:
 `POST /goals/template {"title":"Get promoted","weeks":12,"area":"Work","tasks":["Write up wins",{"title":"Talk to manager","effort":3}]}`

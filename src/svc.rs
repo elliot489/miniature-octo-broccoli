@@ -1,9 +1,10 @@
 //! Domain logic shared by the JSON API and the web UI.
 
 use crate::db::*;
-use crate::scoring::{self, Agg, Joker, JokerDef, PlayCtx};
+use crate::scoring::{self, Agg, CardMods, Joker, JokerDef, PlayCtx};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use rand::seq::SliceRandom;
+use rand::Rng;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -315,6 +316,10 @@ pub fn create_task(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Value>
     if let Some((g, _, _)) = &anchor {
         check_goal(conn, *g)?;
     }
+    let sets = opt_i64(b, "sets")?.unwrap_or(1);
+    if !(1..=20).contains(&sets) {
+        return bad("sets must be 1-20");
+    }
     let rank = if let Some(bf) = opt_i64(b, "before_id")? {
         rank_before(conn, bf)?
     } else if b.get("position").and_then(|v| v.as_str()) == Some("top") {
@@ -344,6 +349,10 @@ pub fn create_task(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Value>
         ],
     )?;
     let id = conn.last_insert_rowid();
+    conn.execute("UPDATE tasks SET sets_total=?1 WHERE id=?2", params![sets, id])?;
+    if has(b, "enhancement") || has(b, "edition") {
+        set_wrappers(conn, id, b)?;
+    }
     if let Some(p) = project {
         let step: f64 = conn.query_row("SELECT COALESCE(MAX(step_rank),0)+1 FROM tasks WHERE project_id=?1", [p], |r| r.get(0))?;
         conn.execute("UPDATE tasks SET project_id=?1, step_rank=?2 WHERE id=?3", params![p, step, id])?;
@@ -400,6 +409,21 @@ pub fn patch_task(conn: &Connection, id: i64, b: &Value, now: NaiveDateTime) -> 
     if has(b, "due_date") {
         conn.execute("UPDATE tasks SET due_date=?1 WHERE id=?2", params![opt_date(b, "due_date")?, id])?;
         changes.push("due_date".into());
+    }
+    if has(b, "sets") {
+        let n = opt_i64(b, "sets")?.unwrap_or(1);
+        if !(1..=20).contains(&n) {
+            return bad("sets must be 1-20");
+        }
+        conn.execute("UPDATE tasks SET sets_total=?1, sets_done=MIN(sets_done, ?1 - 1) WHERE id=?2", params![n, id])?;
+        if n == 1 {
+            conn.execute("UPDATE tasks SET enhancement=NULL WHERE id=?1 AND enhancement='steel'", [id])?;
+        }
+        changes.push(format!("sets -> {n}"));
+    }
+    if has(b, "enhancement") || has(b, "edition") {
+        set_wrappers(conn, id, b)?;
+        changes.push("wrapper".into());
     }
     if has(b, "measure_prompt") {
         conn.execute("UPDATE tasks SET measure_prompt=?1 WHERE id=?2", params![b["measure_prompt"].as_bool().unwrap_or(false) as i64, id])?;
@@ -633,7 +657,7 @@ pub fn hand_tasks(conn: &Connection, today: NaiveDate) -> R<Vec<Value>> {
 pub fn hand_draw(conn: &Connection, today: NaiveDate, ids: Option<Vec<i64>>, count: Option<i64>, force: bool) -> R<Value> {
     let d = ds(today);
     let held: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM hand h JOIN tasks t ON t.id=h.task_id WHERE h.date=?1 AND t.status='queued'",
+        "SELECT COUNT(*) FROM hand h JOIN tasks t ON t.id=h.task_id WHERE h.date=?1 AND t.status='queued' AND COALESCE(t.edition,'')!='ghost'",
         [&d],
         |r| r.get(0),
     )?;
@@ -679,25 +703,38 @@ pub fn hand_return(conn: &Connection, today: NaiveDate, id: i64) -> R<Value> {
 
 // ================================================================ coins / jokers
 
+/// Demo databases have limitless money: the balance shows as this and never moves.
+pub const DEMO_COINS: i64 = 999_999;
+
+pub fn is_demo(conn: &Connection) -> bool {
+    kv_get(conn, "demo").as_deref() == Some("1")
+}
+
 pub fn coins(conn: &Connection) -> i64 {
+    if is_demo(conn) {
+        return DEMO_COINS;
+    }
     kv_i64(conn, "coins", 0)
 }
 fn add_coins(conn: &Connection, n: i64) -> R<()> {
-    kv_set(conn, "coins", &(coins(conn) + n).to_string())?;
+    if is_demo(conn) {
+        return Ok(());
+    }
+    kv_set(conn, "coins", &(coins(conn) + n).max(0).to_string())?;
     Ok(())
 }
 
 pub fn owned_jokers(conn: &Connection) -> R<Vec<Joker>> {
     let rows = query_json(
         conn,
-        "SELECT j.id,j.name,j.def FROM owned_jokers o JOIN jokers j ON j.id=o.joker_id ORDER BY o.slot",
+        "SELECT j.id,j.name,j.def,o.edition FROM owned_jokers o JOIN jokers j ON j.id=o.joker_id ORDER BY o.slot",
         &[],
     )?;
     Ok(rows
         .into_iter()
         .filter_map(|r| {
             let def: JokerDef = serde_json::from_str(r["def"].as_str()?).ok()?;
-            Some(Joker { id: r["id"].as_str()?.into(), name: r["name"].as_str()?.into(), def })
+            Some(Joker { id: r["id"].as_str()?.into(), name: r["name"].as_str()?.into(), def, edition: r["edition"].as_str().map(String::from) })
         })
         .collect())
 }
@@ -705,13 +742,14 @@ pub fn owned_jokers(conn: &Connection) -> R<Vec<Joker>> {
 pub fn jokers_state(conn: &Connection) -> R<Value> {
     let mut owned = query_json(
         conn,
-        "SELECT o.slot,j.id,j.name,j.description,j.rarity,j.price FROM owned_jokers o JOIN jokers j ON j.id=o.joker_id ORDER BY o.slot",
+        "SELECT o.slot,j.id,j.name,j.description,j.rarity,j.price,o.edition FROM owned_jokers o JOIN jokers j ON j.id=o.joker_id ORDER BY o.slot",
         &[],
     )?;
     for o in owned.iter_mut() {
-        o["sell_value"] = json!((o["price"].as_i64().unwrap_or(2) / 2).max(1));
+        let price = o["price"].as_i64().unwrap_or(2) + edition_price(o["edition"].as_str());
+        o["sell_value"] = json!((price / 2).max(1));
     }
-    Ok(json!({"slots": 5, "owned": owned, "coins": coins(conn),
+    Ok(json!({"slots": joker_slots(conn), "owned": owned, "coins": coins(conn),
               "catalog": query_json(conn, "SELECT id,name,description,rarity,price FROM jokers ORDER BY price,name", &[])?}))
 }
 
@@ -724,9 +762,14 @@ pub fn jokers_reorder(conn: &Connection, order: &[String]) -> R<Value> {
     if a != b {
         return bad(format!("order must be a permutation of your owned jokers: {}", cur.join(", ")));
     }
+    let eds: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT joker_id, edition FROM owned_jokers")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     conn.execute("DELETE FROM owned_jokers", [])?;
     for (i, id) in order.iter().enumerate() {
-        conn.execute("INSERT INTO owned_jokers(slot,joker_id) VALUES(?1,?2)", params![i as i64, id])?;
+        let e = eds.iter().find(|(j, _)| j == id).and_then(|(_, e)| e.clone());
+        conn.execute("INSERT INTO owned_jokers(slot,joker_id,edition) VALUES(?1,?2,?3)", params![i as i64, id, e])?;
     }
     jokers_state(conn)
 }
@@ -750,8 +793,9 @@ fn shop_generate(conn: &Connection, today: NaiveDate, reroll: i64) -> R<()> {
         .map(|it| it.collect())
         .unwrap_or_default();
     for (i, p) in picks.iter().enumerate() {
-        conn.execute("INSERT INTO shop(slot,joker_id) VALUES(?1,?2)", params![i as i64, p["id"].as_str()])?;
+        conn.execute("INSERT INTO shop(slot,joker_id,edition) VALUES(?1,?2,?3)", params![i as i64, p["id"].as_str(), roll_edition(&mut rng)])?;
     }
+    generate_packs(conn, &mut rng)?;
     kv_set(conn, "shop_date", &ds(today))?;
     kv_set(conn, "shop_rerolls", &reroll.to_string())?;
     Ok(())
@@ -763,34 +807,41 @@ pub fn shop_state(conn: &Connection, today: NaiveDate) -> R<Value> {
     }
     let items = query_json(
         conn,
-        "SELECT s.slot,s.sold,j.id,j.name,j.description,j.rarity,j.price FROM shop s JOIN jokers j ON j.id=s.joker_id ORDER BY s.slot",
+        "SELECT s.slot,s.sold,j.id,j.name,j.description,j.rarity,j.price,s.edition FROM shop s JOIN jokers j ON j.id=s.joker_id ORDER BY s.slot",
         &[],
     )?;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|mut it| {
+            it["price"] = json!(it["price"].as_i64().unwrap_or(0) + edition_price(it["edition"].as_str()));
+            it
+        })
+        .collect();
     let rerolls = kv_i64(conn, "shop_rerolls", 0);
-    Ok(json!({"coins": coins(conn), "items": items, "reroll_cost": 2 + rerolls, "jokers": jokers_state(conn)?["owned"]}))
+    Ok(json!({"coins": coins(conn), "items": items, "reroll_cost": 2 + rerolls, "jokers": jokers_state(conn)?["owned"],
+              "slots": joker_slots(conn), "packs": query_json(conn, "SELECT slot,kind,size,price,sold FROM shop_packs ORDER BY slot", &[])?,
+              "open_pack": pack_state(conn)?, "demo": is_demo(conn)}))
 }
 
 pub fn shop_buy(conn: &Connection, today: NaiveDate, slot: i64) -> R<Value> {
     shop_state(conn, today)?;
     let item = query_one_json(
         conn,
-        "SELECT s.sold,j.id,j.price,j.name FROM shop s JOIN jokers j ON j.id=s.joker_id WHERE s.slot=?1",
+        "SELECT s.sold,j.id,j.price,j.name,s.edition FROM shop s JOIN jokers j ON j.id=s.joker_id WHERE s.slot=?1",
         &[&slot],
     )?
     .ok_or(Err::NotFound("no such shop slot".into()))?;
     if item["sold"].as_i64() == Some(1) {
         return Err(Err::Conflict("already bought".into()));
     }
-    let owned: i64 = conn.query_row("SELECT COUNT(*) FROM owned_jokers", [], |r| r.get(0))?;
-    if owned >= 5 {
-        return Err(Err::Conflict("all 5 joker slots are full; sell one first".into()));
-    }
-    let price = item["price"].as_i64().unwrap();
+    let edition = item["edition"].as_str().map(String::from);
+    check_joker_room(conn, edition.as_deref())?;
+    let price = item["price"].as_i64().unwrap() + edition_price(edition.as_deref());
     if coins(conn) < price {
         return Err(Err::Conflict(format!("costs {price} coins, you have {}", coins(conn))));
     }
     add_coins(conn, -price)?;
-    conn.execute("INSERT INTO owned_jokers(slot,joker_id) VALUES(?1,?2)", params![owned, item["id"].as_str()])?;
+    add_joker(conn, item["id"].as_str().unwrap(), edition.as_deref())?;
     conn.execute("UPDATE shop SET sold=1 WHERE slot=?1", [slot])?;
     Ok(json!({"bought": item["name"], "coins": coins(conn)}))
 }
@@ -798,19 +849,13 @@ pub fn shop_buy(conn: &Connection, today: NaiveDate, slot: i64) -> R<Value> {
 pub fn shop_sell(conn: &Connection, slot: i64) -> R<Value> {
     let j = query_one_json(
         conn,
-        "SELECT o.joker_id,j.price,j.name FROM owned_jokers o JOIN jokers j ON j.id=o.joker_id WHERE o.slot=?1",
+        "SELECT o.joker_id,j.price,j.name,o.edition FROM owned_jokers o JOIN jokers j ON j.id=o.joker_id WHERE o.slot=?1",
         &[&slot],
     )?
     .ok_or(Err::NotFound("no joker in that slot".into()))?;
-    let v = (j["price"].as_i64().unwrap() / 2).max(1);
+    let v = ((j["price"].as_i64().unwrap() + edition_price(j["edition"].as_str())) / 2).max(1);
     conn.execute("DELETE FROM owned_jokers WHERE slot=?1", [slot])?;
-    // close the gap so slots stay contiguous
-    let rest_all = query_json(conn, "SELECT joker_id FROM owned_jokers ORDER BY slot", &[])?;
-    let ids: Vec<String> = rest_all.iter().map(|r| r["joker_id"].as_str().unwrap().to_string()).collect();
-    conn.execute("DELETE FROM owned_jokers", [])?;
-    for (i, id) in ids.iter().enumerate() {
-        conn.execute("INSERT INTO owned_jokers(slot,joker_id) VALUES(?1,?2)", params![i as i64, id])?;
-    }
+    compact_jokers(conn)?;
     add_coins(conn, v)?;
     Ok(json!({"sold": j["name"], "refund": v, "coins": coins(conn)}))
 }
@@ -852,6 +897,12 @@ pub fn settle_blinds(conn: &Connection, today: NaiveDate) -> R<()> {
             }
         } else {
             streak = 0;
+            if kv_get(conn, "double_shift_date").as_deref() == Some(ds(d).as_str()) {
+                add_coins(conn, -5)?;
+            }
+        }
+        if kv_get(conn, "double_shift_date").as_deref() == Some(ds(d).as_str()) {
+            conn.execute("DELETE FROM kv WHERE key IN ('double_shift_date','double_shift_left')", [])?;
         }
         kv_set(conn, "blind_streak", &streak.to_string())?;
         d += Duration::days(1);
@@ -948,6 +999,8 @@ pub fn badges(conn: &Connection) -> R<Value> {
 // ================================================================ plays
 
 struct PlayInput<'a> {
+    kind: &'a str,
+    card: CardMods,
     ref_id: i64,
     label: &'a str,
     effort: u8,
@@ -967,7 +1020,24 @@ fn record_play(conn: &Connection, now: NaiveDateTime, p: PlayInput) -> R<Value> 
         None => String::new(),
     };
     let nth: i64 = conn.query_row("SELECT COUNT(*) FROM plays WHERE date=?1", [ds(today)], |r| r.get(0))?;
+    let mut card = p.card;
+    card.area_level = match p.area {
+        Some(a) => conn.query_row("SELECT level FROM areas WHERE id=?1", [a], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u32,
+        None => 0,
+    };
+    card.blind_streak = kv_i64(conn, "blind_streak", 0).max(0) as u32;
+    let ds_left = if kv_get(conn, "double_shift_date").as_deref() == Some(ds(today).as_str()) { kv_i64(conn, "double_shift_left", 0) } else { 0 };
+    if ds_left > 0 {
+        card.double_shift = true;
+        kv_set(conn, "double_shift_left", &(ds_left - 1).to_string())?;
+    }
+    if card.enhancement.as_deref() == Some("lucky") {
+        let mut rng = rand::thread_rng();
+        card.lucky_mult = rng.gen_ratio(1, 4);
+        card.lucky_coin = rng.gen_ratio(1, 8);
+    }
     let ctx = PlayCtx {
+        card,
         effort: p.effort,
         area: area_name,
         minutes: now.hour() * 60 + now.minute(),
@@ -984,7 +1054,7 @@ fn record_play(conn: &Connection, now: NaiveDateTime, p: PlayInput) -> R<Value> 
         params![
             ts(now),
             ds(today),
-            "task",
+            p.kind,
             p.ref_id,
             p.label,
             p.area,
@@ -1047,11 +1117,60 @@ pub fn complete_task(conn: &Connection, id: i64, value: Option<f64>, now: NaiveD
         Some("dropped") => return Err(Err::Conflict("task was dropped; restore it first".into())),
         _ => {}
     }
-    let measure = t["measure_prompt"].as_i64() == Some(1) && t["goal_id"].as_i64().is_some();
+    let sets_total = t["sets_total"].as_i64().unwrap_or(1).max(1);
+    let set_no = t["sets_done"].as_i64().unwrap_or(0) + 1;
+    let last_set = set_no >= sets_total;
+    let enhancement = t["enhancement"].as_str().map(String::from);
+    let overdue = t["due_date"].as_str().map_or(false, |d| d < ds(now.date()).as_str());
+    let card = CardMods {
+        enhancement: enhancement.clone(),
+        edition: t["edition"].as_str().map(String::from),
+        set_no: if sets_total > 1 { set_no as u32 } else { 0 },
+        overdue,
+        ..Default::default()
+    };
+    let measure = last_set && t["measure_prompt"].as_i64() == Some(1) && t["goal_id"].as_i64().is_some();
     if measure && value.is_none() {
         return bad("this task records a goal measurement: pass \"value\" (e.g. your max reps)");
     }
-    conn.execute("UPDATE tasks SET status='done', done_at=?1 WHERE id=?2", params![ts(now), id])?;
+    if enhancement.as_deref() == Some("glass") && overdue {
+        conn.execute("UPDATE tasks SET enhancement=NULL WHERE id=?1", [id])?;
+        log_event(conn, id, now, "shattered", "Glass broke: played after its due date")?;
+    }
+    let project = t["project_id"].as_i64();
+    if !last_set {
+        // one set of a repeatable task: it scores and stays in the hand for the next set
+        conn.execute("UPDATE tasks SET sets_done=?1 WHERE id=?2", params![set_no, id])?;
+        log_event(conn, id, now, "set", format!("set {set_no} of {sets_total}"))?;
+        let mut out = record_play(
+            conn,
+            now,
+            PlayInput {
+                kind: "task",
+                card,
+                ref_id: id,
+                label: &format!("{} (set {set_no}/{sets_total})", t["title"].as_str().unwrap_or("")),
+                effort: t["effort"].as_i64().unwrap_or(2) as u8,
+                area: t["area_id"].as_i64(),
+                is_subtask: !t["parent_id"].is_null() || project.is_some(),
+                has_goal: !t["goal_id"].is_null(),
+                in_project: project.is_some(),
+                final_step: false,
+            },
+        )?;
+        out["set"] = json!({"done": set_no, "total": sets_total});
+        kv_set(conn, "last_play", &out.to_string())?;
+        return Ok(out);
+    }
+    // Steel pays +1 when every set lands on the same day
+    let steel_bonus = enhancement.as_deref() == Some("steel")
+        && sets_total > 1
+        && conn.query_row(
+            "SELECT COUNT(*) FROM plays WHERE kind='task' AND ref_id=?1 AND date=?2",
+            params![id, ds(now.date())],
+            |r| r.get::<_, i64>(0),
+        )? == sets_total - 1;
+    conn.execute("UPDATE tasks SET status='done', done_at=?1, sets_done=sets_total WHERE id=?2", params![ts(now), id])?;
     log_event(conn, id, now, "completed", "")?;
     if measure {
         conn.execute(
@@ -1059,17 +1178,19 @@ pub fn complete_task(conn: &Connection, id: i64, value: Option<f64>, now: NaiveD
             params![t["goal_id"].as_i64(), ts(now), value.unwrap(), t["title"].as_str(), id],
         )?;
     }
-    let project = t["project_id"].as_i64();
     let final_step = match project {
         Some(p) => open_steps(conn, p)? == 0,
         None => false,
     };
+    let label = if sets_total > 1 { format!("{} (set {set_no}/{sets_total})", t["title"].as_str().unwrap_or("")) } else { t["title"].as_str().unwrap_or("").to_string() };
     let mut out = record_play(
         conn,
         now,
         PlayInput {
+            kind: "task",
+            card,
             ref_id: id,
-            label: t["title"].as_str().unwrap_or(""),
+            label: &label,
             effort: t["effort"].as_i64().unwrap_or(2) as u8,
             area: t["area_id"].as_i64(),
             is_subtask: !t["parent_id"].is_null() || project.is_some(),
@@ -1078,6 +1199,17 @@ pub fn complete_task(conn: &Connection, id: i64, value: Option<f64>, now: NaiveD
             final_step,
         },
     )?;
+    if steel_bonus {
+        add_coins(conn, 1)?;
+        // booked on the play so that reopening the task takes it back
+        conn.execute("UPDATE plays SET coins=coins+1 WHERE id=?1", [out["play"]["id"].as_i64()])?;
+        out["play"]["coins"] = json!(out["play"]["coins"].as_i64().unwrap_or(0) + 1);
+        out["steel_bonus"] = json!(1);
+        out["coins_total"] = json!(coins(conn));
+    }
+    if sets_total > 1 {
+        out["set"] = json!({"done": set_no, "total": sets_total});
+    }
     if let (Some(p), true) = (project, final_step) {
         let reward = scoring::project_reward(done_steps(conn, p)?);
         let n = conn.execute(
@@ -1113,7 +1245,7 @@ pub fn reopen_task(conn: &Connection, id: i64, now: NaiveDateTime) -> R<Value> {
     if t["status"] != "done" {
         return Err(Err::Conflict("task is not done".into()));
     }
-    conn.execute("UPDATE tasks SET status='queued', done_at=NULL WHERE id=?1", [id])?;
+    conn.execute("UPDATE tasks SET status='queued', done_at=NULL, sets_done=0 WHERE id=?1", [id])?;
     undo_plays(conn, "task", id)?;
     if let Some(p) = t["project_id"].as_i64() {
         // the project is open again; its clear bonus goes back
@@ -1161,7 +1293,9 @@ pub fn create_goal(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Value>
             ts(now)
         ],
     )?;
-    get_goal(conn, conn.last_insert_rowid(), now.date())
+    let id = conn.last_insert_rowid();
+    habit_fields(conn, id, b)?;
+    get_goal(conn, id, now.date())
 }
 
 pub fn patch_goal(conn: &Connection, id: i64, b: &Value, now: NaiveDateTime) -> R<Value> {
@@ -1181,6 +1315,7 @@ pub fn patch_goal(conn: &Connection, id: i64, b: &Value, now: NaiveDateTime) -> 
     if has(b, "target_value") {
         conn.execute("UPDATE goals SET target_value=?1 WHERE id=?2", params![opt_f64(b, "target_value")?, id])?;
     }
+    habit_fields(conn, id, b)?;
     if let Some(s) = opt_str(b, "status")? {
         if !["active", "completed", "abandoned"].contains(&s.as_str()) {
             return bad("status must be active, completed or abandoned");
@@ -1221,6 +1356,9 @@ pub fn get_goal(conn: &Connection, id: i64, today: NaiveDate) -> R<Value> {
         |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get(1)?)),
     )?;
     g["progress"] = json!({"tasks_done": total - open, "tasks_total": total});
+    if !g["cadence"].is_null() {
+        g["habit"] = habit_info(conn, &g, today);
+    }
     if let (Some(s), Some(e)) = (g["start_date"].as_str(), g["end_date"].as_str()) {
         let (s, e) = (parse_date(s)?, parse_date(e)?);
         let len = (e - s).num_days().max(1) as f64;
@@ -1562,6 +1700,592 @@ pub fn set_setting(conn: &Connection, b: &Value) -> R<Value> {
     Ok(json!({"hand_size": hand_size(conn), "coins": coins(conn)}))
 }
 
+// ================================================================ wrappers (enhancements and editions)
+
+pub fn tool_name(enh: &str) -> &'static str {
+    match enh {
+        "steel" => "Anvil",
+        "gold" => "Gilding",
+        "glass" => "Kiln",
+        "stone" => "Quarry",
+        "lucky" => "Clover",
+        "wild" => "Chameleon",
+        "bonus" => "Chip Stack",
+        _ => "Spark",
+    }
+}
+
+pub fn enhancement_rule(enh: &str) -> &'static str {
+    match enh {
+        "steel" => "+N Mult on set N; stays in hand until every set is done; all sets in one day pays +$1",
+        "gold" => "+$2 every time you play it",
+        "glass" => "x2 Mult, but it shatters if played after its due date",
+        "stone" => "Always a flat 50 Chips; no jokers trigger on it",
+        "lucky" => "1 in 4: +10 Mult. 1 in 8: +$5",
+        "wild" => "Counts as every area, so every area joker triggers",
+        "bonus" => "+30 Chips",
+        _ => "+4 Mult, +1 more per day of your blind streak (up to +8)",
+    }
+}
+
+/// Why `enh` can't go on this task, if it can't.
+fn enhancement_blocker(t: &Value, enh: &str) -> Option<String> {
+    if enh == "steel" && t["sets_total"].as_i64().unwrap_or(1) < 2 {
+        return Some(format!("Steel only fits a task done in sets; give \"{}\" 2 or more sets first", t["title"].as_str().unwrap_or("")));
+    }
+    if enh == "glass" && t["due_date"].is_null() {
+        return Some(format!("Glass needs a due date; \"{}\" has none", t["title"].as_str().unwrap_or("")));
+    }
+    None
+}
+
+fn set_wrappers(conn: &Connection, id: i64, b: &Value) -> R<()> {
+    let t = get_task_row(conn, id)?;
+    if has(b, "enhancement") {
+        let e = opt_str(b, "enhancement")?;
+        if let Some(e) = &e {
+            if !scoring::ENHANCEMENTS.contains(&e.as_str()) {
+                return bad(format!("enhancement must be one of {}", scoring::ENHANCEMENTS.join(", ")));
+            }
+            if let Some(why) = enhancement_blocker(&t, e) {
+                return bad(why);
+            }
+        }
+        conn.execute("UPDATE tasks SET enhancement=?1 WHERE id=?2", params![e, id])?;
+    }
+    if has(b, "edition") {
+        let e = opt_str(b, "edition")?;
+        if let Some(e) = &e {
+            if !scoring::EDITIONS.contains(&e.as_str()) {
+                return bad(format!("edition must be one of {}", scoring::EDITIONS.join(", ")));
+            }
+        }
+        conn.execute("UPDATE tasks SET edition=?1 WHERE id=?2", params![e, id])?;
+    }
+    Ok(())
+}
+
+fn edition_price(e: Option<&str>) -> i64 {
+    match e {
+        Some("foil") => 2,
+        Some("holo") => 3,
+        Some("prism") => 5,
+        Some("ghost") => 4,
+        _ => 0,
+    }
+}
+
+fn roll_edition(rng: &mut impl Rng) -> Option<&'static str> {
+    let r: f64 = rng.r#gen();
+    if r < 0.04 {
+        Some("foil")
+    } else if r < 0.07 {
+        Some("holo")
+    } else if r < 0.09 {
+        Some("prism")
+    } else if r < 0.10 {
+        Some("ghost")
+    } else {
+        None
+    }
+}
+
+/// Five slots, plus one for every Ghost joker (a Ghost takes no slot).
+pub fn joker_slots(conn: &Connection) -> i64 {
+    5 + conn.query_row("SELECT COUNT(*) FROM owned_jokers WHERE edition='ghost'", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+}
+
+fn check_joker_room(conn: &Connection, edition: Option<&str>) -> R<()> {
+    if edition == Some("ghost") {
+        return Ok(());
+    }
+    let used: i64 = conn.query_row("SELECT COUNT(*) FROM owned_jokers WHERE COALESCE(edition,'')!='ghost'", [], |r| r.get(0))?;
+    if used >= 5 {
+        return Err(Err::Conflict("all 5 joker slots are full; sell one first".into()));
+    }
+    Ok(())
+}
+
+fn add_joker(conn: &Connection, id: &str, edition: Option<&str>) -> R<()> {
+    let n: i64 = conn.query_row("SELECT COALESCE(MAX(slot)+1,0) FROM owned_jokers", [], |r| r.get(0))?;
+    conn.execute("INSERT INTO owned_jokers(slot,joker_id,edition) VALUES(?1,?2,?3)", params![n, id, edition])?;
+    Ok(())
+}
+
+/// Renumber owned slots 0..n, keeping order and editions.
+fn compact_jokers(conn: &Connection) -> R<()> {
+    let rows: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT joker_id, edition FROM owned_jokers ORDER BY slot")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    conn.execute("DELETE FROM owned_jokers", [])?;
+    for (i, (id, e)) in rows.iter().enumerate() {
+        conn.execute("INSERT INTO owned_jokers(slot,joker_id,edition) VALUES(?1,?2,?3)", params![i as i64, id, e])?;
+    }
+    Ok(())
+}
+
+// ================================================================ booster packs
+
+fn pack_price(size: &str) -> i64 {
+    match size {
+        "jumbo" => 6,
+        "mega" => 8,
+        _ => 4,
+    }
+}
+
+/// (cards shown, cards you keep). Jester packs show one fewer card.
+fn pack_counts(kind: &str, size: &str) -> (usize, i64) {
+    let shown = match size {
+        "normal" => 3,
+        _ => 5,
+    } - if kind == "jester" { 1 } else { 0 };
+    (shown, if size == "mega" { 2 } else { 1 })
+}
+
+fn generate_packs(conn: &Connection, rng: &mut impl Rng) -> R<()> {
+    conn.execute("DELETE FROM shop_packs", [])?;
+    // After Hours packs only stock after 21:00 (any time in the demo), about 1 restock in 6
+    let late = chrono::Local::now().hour() >= 21 || is_demo(conn);
+    let mut kinds: Vec<(&str, f64)> = vec![("jester", 30.0), ("tuneup", 25.0), ("almanac", 20.0), ("wrapped", 20.0)];
+    if late {
+        kinds.push(("afterhours", 10.0));
+    }
+    for slot in 0..2 {
+        let kind = kinds.choose_weighted(rng, |k| k.1).map(|k| k.0).unwrap_or("jester");
+        let size = [("normal", 60.0), ("jumbo", 30.0), ("mega", 10.0)].choose_weighted(rng, |k| k.1).map(|k| k.0).unwrap_or("normal");
+        conn.execute(
+            "INSERT INTO shop_packs(slot,kind,size,price) VALUES(?1,?2,?3,?4)",
+            params![slot, kind, size, pack_price(size)],
+        )?;
+    }
+    Ok(())
+}
+
+fn pack_options(conn: &Connection, kind: &str, n: usize, today: NaiveDate) -> R<Vec<Value>> {
+    let mut rng = rand::thread_rng();
+    let mut out = vec![];
+    match kind {
+        "jester" => {
+            let pool = query_json(conn, "SELECT id,name,description,rarity,price FROM jokers WHERE id NOT IN (SELECT joker_id FROM owned_jokers)", &[])?;
+            let w = |r: &Value| match r["rarity"].as_str() {
+                Some("common") => 60.0,
+                Some("uncommon") => 30.0,
+                Some("rare") => 9.0,
+                _ => 1.0,
+            };
+            if let Ok(it) = pool.choose_multiple_weighted(&mut rng, n.min(pool.len()), w) {
+                for j in it {
+                    let mut o = j.clone();
+                    o["type"] = json!("joker");
+                    o["edition"] = json!(roll_edition(&mut rng));
+                    out.push(o);
+                }
+            }
+        }
+        "tuneup" => {
+            let mut e: Vec<&str> = scoring::ENHANCEMENTS.to_vec();
+            e.shuffle(&mut rng);
+            for enh in e.into_iter().take(n) {
+                out.push(json!({"type": "tool", "enhancement": enh, "name": tool_name(enh),
+                                "description": format!("Make one task card {}. {}", cap(enh), enhancement_rule(enh)),
+                                "needs_task": true}));
+            }
+        }
+        "almanac" => {
+            let mut areas = query_json(conn, "SELECT id,name,level FROM areas WHERE archived=0", &[])?;
+            areas.shuffle(&mut rng);
+            for a in areas.into_iter().take(n) {
+                let lvl = a["level"].as_i64().unwrap_or(0) + 1;
+                out.push(json!({"type": "area", "area": a["name"], "area_id": a["id"], "level": lvl, "name": a["name"],
+                                "description": format!("{} to level {lvl}: every {} task gets +{} Chips and +{lvl} Mult", a["name"].as_str().unwrap_or(""), a["name"].as_str().unwrap_or(""), 10 * lvl)}));
+            }
+        }
+        "wrapped" => {
+            let q = queue(conn, today, false)?;
+            let mut tasks: Vec<Value> = q.as_array().unwrap().iter().filter(|t| t["ready"] == true).take(30).cloned().collect();
+            tasks.shuffle(&mut rng);
+            for t in tasks.into_iter().take(n) {
+                let mut o = json!({"type": "wrapped", "task_id": t["id"], "title": t["title"], "name": t["title"]});
+                if rng.gen_ratio(3, 10) {
+                    let e = ["foil", "holo", "prism", "ghost"][rng.gen_range(0..4)];
+                    o["edition"] = json!(e);
+                    o["description"] = json!(format!("{} edition", cap(e)));
+                } else {
+                    let ok: Vec<&str> = scoring::ENHANCEMENTS.iter().copied().filter(|e| enhancement_blocker(&t, e).is_none()).collect();
+                    let e = ok[rng.gen_range(0..ok.len())];
+                    o["enhancement"] = json!(e);
+                    o["description"] = json!(format!("{}: {}", cap(e), enhancement_rule(e)));
+                }
+                out.push(o);
+            }
+        }
+        _ => {
+            let mut cards = vec![
+                ("ghost", "Ghost", "Give a random joker the Ghost edition (it stops taking a slot)", false),
+                ("echo", "Echo", "Copy one task's enhancement onto another task", true),
+                ("letgo", "Let Go", "Drop a task that is 14+ days overdue or has waited 14+ days. Gain $3, no penalty", true),
+                ("double", "Double Shift", "Your next 3 plays today get x2 Mult. Lose $5 if you miss today's blind", false),
+            ];
+            cards.shuffle(&mut rng);
+            for (id, name, desc, needs) in cards.into_iter().take(n) {
+                out.push(json!({"type": "spectral", "card": id, "name": name, "description": desc, "needs_task": needs}));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+pub fn pack_state(conn: &Connection) -> R<Value> {
+    let mut p = query_one_json(conn, "SELECT kind,size,picks_left,options FROM pack_open WHERE id=1", &[])?;
+    if let Some(p) = p.as_mut() {
+        parse_json_cols(std::slice::from_mut(p), &["options"]);
+    }
+    Ok(p.unwrap_or(Value::Null))
+}
+
+pub fn pack_buy(conn: &Connection, today: NaiveDate, slot: i64) -> R<Value> {
+    shop_state(conn, today)?;
+    if !pack_state(conn)?.is_null() {
+        return Err(Err::Conflict("finish opening your current pack first".into()));
+    }
+    let p = query_one_json(conn, "SELECT kind,size,price,sold FROM shop_packs WHERE slot=?1", &[&slot])?
+        .ok_or(Err::NotFound("no such pack slot".into()))?;
+    if p["sold"].as_i64() == Some(1) {
+        return Err(Err::Conflict("already bought".into()));
+    }
+    let (kind, size) = (p["kind"].as_str().unwrap().to_string(), p["size"].as_str().unwrap().to_string());
+    let price = p["price"].as_i64().unwrap_or(4);
+    if coins(conn) < price {
+        return Err(Err::Conflict(format!("costs {price} coins, you have {}", coins(conn))));
+    }
+    let (shown, keep) = pack_counts(&kind, &size);
+    let options = pack_options(conn, &kind, shown, today)?;
+    if options.is_empty() {
+        return Err(Err::Conflict(match kind.as_str() {
+            "wrapped" => "a Wrapped pack needs tasks in your queue".into(),
+            "jester" => "you already own every joker".into(),
+            _ => "this pack has nothing to offer right now".into(),
+        }));
+    }
+    add_coins(conn, -price)?;
+    conn.execute("UPDATE shop_packs SET sold=1 WHERE slot=?1", [slot])?;
+    conn.execute(
+        "INSERT INTO pack_open(id,kind,size,picks_left,options) VALUES(1,?1,?2,?3,?4)",
+        params![kind, size, keep.min(options.len() as i64), json!(options).to_string()],
+    )?;
+    Ok(json!({"open_pack": pack_state(conn)?, "coins": coins(conn)}))
+}
+
+fn queued_task(conn: &Connection, id: Option<i64>, what: &str) -> R<Value> {
+    let id = id.ok_or(Err::Bad(format!("{what}: pick a task (task_id)")))?;
+    let t = get_task_row(conn, id)?;
+    if t["status"] != "queued" {
+        return bad(format!("\"{}\" is not an open task", t["title"].as_str().unwrap_or("")));
+    }
+    Ok(t)
+}
+
+/// Take option `index` from the open pack. Tools, Echo and Let Go also need `task_id`
+/// (Echo copies from `source_id` onto `task_id`).
+pub fn pack_choose(conn: &Connection, now: NaiveDateTime, index: usize, b: &Value) -> R<Value> {
+    let p = pack_state(conn)?;
+    if p.is_null() {
+        return Err(Err::Conflict("no pack is open".into()));
+    }
+    let mut options = p["options"].as_array().cloned().unwrap_or_default();
+    let o = options.get(index).cloned().ok_or(Err::NotFound("no such card in this pack".into()))?;
+    if o["taken"] == true {
+        return Err(Err::Conflict("you already took that card".into()));
+    }
+    let task_id = opt_i64(b, "task_id")?;
+    let today = now.date();
+    let msg: String = match o["type"].as_str().unwrap_or("") {
+        "joker" => {
+            let ed = o["edition"].as_str();
+            check_joker_room(conn, ed)?;
+            add_joker(conn, o["id"].as_str().unwrap_or(""), ed)?;
+            format!("{} joined your jokers", o["name"].as_str().unwrap_or(""))
+        }
+        "tool" => {
+            let enh = o["enhancement"].as_str().unwrap_or("");
+            let t = queued_task(conn, task_id, o["name"].as_str().unwrap_or("tool"))?;
+            if let Some(why) = enhancement_blocker(&t, enh) {
+                return bad(why);
+            }
+            conn.execute("UPDATE tasks SET enhancement=?1 WHERE id=?2", params![enh, t["id"].as_i64()])?;
+            log_event(conn, t["id"].as_i64().unwrap(), now, "enhanced", cap(enh))?;
+            format!("\"{}\" is now {}", t["title"].as_str().unwrap_or(""), cap(enh))
+        }
+        "area" => {
+            conn.execute("UPDATE areas SET level=level+1 WHERE id=?1", [o["area_id"].as_i64()])?;
+            format!("{} is now level {}", o["area"].as_str().unwrap_or(""), o["level"])
+        }
+        "wrapped" => {
+            let t = queued_task(conn, o["task_id"].as_i64(), "wrapped card")?;
+            set_wrappers(conn, t["id"].as_i64().unwrap(), &o)?;
+            format!("\"{}\" keeps its {}", t["title"].as_str().unwrap_or(""), o["description"].as_str().unwrap_or("wrapper"))
+        }
+        _ => match o["card"].as_str().unwrap_or("") {
+            "ghost" => {
+                let ids: Vec<i64> = conn
+                    .prepare("SELECT slot FROM owned_jokers WHERE COALESCE(edition,'')!='ghost'")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let slot = *ids.choose(&mut rand::thread_rng()).ok_or(Err::Conflict("you have no joker to turn Ghost".into()))?;
+                conn.execute("UPDATE owned_jokers SET edition='ghost' WHERE slot=?1", [slot])?;
+                let name: String = conn.query_row("SELECT j.name FROM owned_jokers o JOIN jokers j ON j.id=o.joker_id WHERE o.slot=?1", [slot], |r| r.get(0))?;
+                format!("{name} is now a Ghost and frees a slot")
+            }
+            "echo" => {
+                let src = queued_task(conn, opt_i64(b, "source_id")?, "Echo: the task to copy from (source_id)")?;
+                let dst = queued_task(conn, task_id, "Echo")?;
+                let enh = src["enhancement"].as_str().ok_or(Err::Bad(format!("\"{}\" has no enhancement to copy", src["title"].as_str().unwrap_or(""))))?;
+                if let Some(why) = enhancement_blocker(&dst, enh) {
+                    return bad(why);
+                }
+                conn.execute("UPDATE tasks SET enhancement=?1 WHERE id=?2", params![enh, dst["id"].as_i64()])?;
+                format!("\"{}\" is now {}", dst["title"].as_str().unwrap_or(""), cap(enh))
+            }
+            "letgo" => {
+                let t = queued_task(conn, task_id, "Let Go")?;
+                let cutoff = ds(today - Duration::days(14));
+                let stale = t["due_date"].as_str().map_or(false, |d| d <= cutoff.as_str())
+                    || t["created_at"].as_str().map_or(false, |c| &c[..10.min(c.len())] <= cutoff.as_str());
+                if !stale {
+                    return bad("Let Go only takes a task that is 14+ days overdue or has waited 14+ days");
+                }
+                drop_task(conn, t["id"].as_i64().unwrap(), true, now)?;
+                add_coins(conn, 3)?;
+                format!("Let go of \"{}\". +$3", t["title"].as_str().unwrap_or(""))
+            }
+            _ => {
+                kv_set(conn, "double_shift_date", &ds(today))?;
+                kv_set(conn, "double_shift_left", "3")?;
+                "Double Shift: your next 3 plays today get x2 Mult".into()
+            }
+        },
+    };
+    options[index]["taken"] = json!(true);
+    let left = p["picks_left"].as_i64().unwrap_or(1) - 1;
+    if left <= 0 || options.iter().all(|o| o["taken"] == true) {
+        conn.execute("DELETE FROM pack_open", [])?;
+    } else {
+        conn.execute("UPDATE pack_open SET picks_left=?1, options=?2 WHERE id=1", params![left, json!(options).to_string()])?;
+    }
+    Ok(json!({"message": msg, "open_pack": pack_state(conn)?, "coins": coins(conn)}))
+}
+
+pub fn pack_skip(conn: &Connection) -> R<Value> {
+    conn.execute("DELETE FROM pack_open", [])?;
+    Ok(json!({"open_pack": Value::Null, "coins": coins(conn)}))
+}
+
+// ================================================================ habit goals
+
+fn week_start(d: NaiveDate) -> NaiveDate {
+    d - Duration::days(d.weekday().num_days_from_monday() as i64)
+}
+
+fn checkins_between(conn: &Connection, goal: i64, from: NaiveDate, to: NaiveDate) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM goal_checkins WHERE goal_id=?1 AND date>=?2 AND date<=?3",
+        params![goal, ds(from), ds(to)],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// Progress for a habit goal: this period's count, whether it is met, the streak of periods met
+/// (the current one counts once it is met), and the last 7 days.
+pub fn habit_info(conn: &Connection, goal: &Value, today: NaiveDate) -> Value {
+    let id = goal["id"].as_i64().unwrap_or(0);
+    let cadence = goal["cadence"].as_str().unwrap_or("daily");
+    let target = goal["cadence_target"].as_i64().unwrap_or(1).max(1);
+    let weekly = cadence == "weekly";
+    let period = |d: NaiveDate| if weekly { (week_start(d), week_start(d) + Duration::days(6)) } else { (d, d) };
+    let (from, to) = period(today);
+    let count = checkins_between(conn, id, from, to);
+    let today_count = checkins_between(conn, id, today, today);
+    let mut streak = if count >= target { 1 } else { 0 };
+    let mut cur = from - Duration::days(1);
+    let started = goal["start_date"].as_str().and_then(|s| parse_date(s).ok()).unwrap_or(today - Duration::days(800));
+    for _ in 0..800 {
+        if cur < started {
+            break;
+        }
+        let (f, t) = period(cur);
+        if checkins_between(conn, id, f, t) >= target {
+            streak += 1;
+            cur = f - Duration::days(1);
+        } else {
+            break;
+        }
+    }
+    let last7: Vec<i64> = (0..7).rev().map(|i| checkins_between(conn, id, today - Duration::days(i), today - Duration::days(i))).collect();
+    let can = if weekly { today_count == 0 } else { today_count < target };
+    json!({"cadence": cadence, "target": target, "count": count, "done": count >= target, "streak": streak,
+           "today": today_count, "can_check_in": can, "last7": last7,
+           "period": if weekly { "this week" } else { "today" }})
+}
+
+fn habit_fields(conn: &Connection, id: i64, b: &Value) -> R<()> {
+    if has(b, "cadence") {
+        let c = opt_str(b, "cadence")?;
+        if let Some(c) = &c {
+            if c != "daily" && c != "weekly" {
+                return bad("cadence must be daily or weekly");
+            }
+        }
+        conn.execute("UPDATE goals SET cadence=?1 WHERE id=?2", params![c, id])?;
+    }
+    if has(b, "cadence_target") {
+        let n = opt_i64(b, "cadence_target")?.unwrap_or(1);
+        if !(1..=14).contains(&n) {
+            return bad("cadence_target must be 1-14");
+        }
+        conn.execute("UPDATE goals SET cadence_target=?1 WHERE id=?2", params![n, id])?;
+    }
+    if has(b, "habit_effort") {
+        let n = opt_i64(b, "habit_effort")?.unwrap_or(1);
+        if !(1..=5).contains(&n) {
+            return bad("habit_effort must be 1-5");
+        }
+        conn.execute("UPDATE goals SET habit_effort=?1 WHERE id=?2", params![n, id])?;
+    }
+    let (c, n): (Option<String>, i64) = conn.query_row("SELECT cadence, cadence_target FROM goals WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if c.as_deref() == Some("weekly") && n > 7 {
+        return bad("a weekly habit can be at most 7 times a week (one check-in a day)");
+    }
+    Ok(())
+}
+
+/// Tick off a habit goal for today. It scores like a card: effort `habit_effort`, the goal's area.
+pub fn goal_checkin(conn: &Connection, id: i64, now: NaiveDateTime) -> R<Value> {
+    let g = get_goal_row(conn, id)?;
+    if g["cadence"].is_null() {
+        return bad("this goal doesn't track a habit (set cadence to daily or weekly)");
+    }
+    if g["status"] != "active" {
+        return Err(Err::Conflict("this goal is not active".into()));
+    }
+    let today = now.date();
+    let info = habit_info(conn, &g, today);
+    if info["can_check_in"] != true {
+        return Err(Err::Conflict(if g["cadence"] == "weekly" { "already ticked off today".into() } else { "already done enough times today".into() }));
+    }
+    conn.execute("INSERT INTO goal_checkins(goal_id,date,at) VALUES(?1,?2,?3)", params![id, ds(today), ts(now)])?;
+    let cid = conn.last_insert_rowid();
+    let mut out = record_play(
+        conn,
+        now,
+        PlayInput {
+            kind: "habit",
+            card: CardMods::default(),
+            ref_id: cid,
+            label: g["title"].as_str().unwrap_or(""),
+            effort: g["habit_effort"].as_i64().unwrap_or(1) as u8,
+            area: g["area_id"].as_i64(),
+            is_subtask: false,
+            has_goal: true,
+            in_project: false,
+            final_step: false,
+        },
+    )?;
+    out["goal"] = get_goal(conn, id, today)?;
+    Ok(out)
+}
+
+/// Undo today's latest check-in for a habit goal, taking back its score and coins.
+pub fn goal_checkin_undo(conn: &Connection, id: i64, today: NaiveDate) -> R<Value> {
+    let cid: i64 = conn
+        .query_row("SELECT id FROM goal_checkins WHERE goal_id=?1 AND date=?2 ORDER BY id DESC LIMIT 1", params![id, ds(today)], |r| r.get(0))
+        .map_err(|_| Err::NotFound("no check-in today to undo".into()))?;
+    undo_plays(conn, "habit", cid)?;
+    conn.execute("DELETE FROM goal_checkins WHERE id=?1", [cid])?;
+    get_goal(conn, id, today)
+}
+
+// ================================================================ demo
+
+const DEMO_TASKS: &[(&str, &str, i64, i64)] = &[
+    ("Pull-ups", "Health", 2, 5),
+    ("Push-ups", "Health", 1, 3),
+    ("Squats", "Health", 2, 4),
+    ("Run 5k", "Health", 3, 1),
+    ("Book dentist", "Health", 1, 1),
+    ("Stretch for 10 minutes", "Health", 1, 1),
+    ("Deep work: write the proposal", "Focus", 4, 1),
+    ("Clear the inbox", "Focus", 2, 1),
+    ("Plan next week", "Focus", 2, 1),
+    ("Weekly review", "Focus", 3, 1),
+    ("Quarterly report", "Work", 4, 1),
+    ("Reply to the client", "Work", 1, 1),
+    ("Fix the login bug", "Work", 3, 1),
+    ("Prep slides for Monday", "Work", 3, 1),
+    ("File receipts", "Work", 1, 1),
+    ("Fix bike brakes", "Home", 2, 1),
+    ("Do the tax return", "Home", 5, 1),
+    ("Hoover the flat", "Home", 2, 1),
+    ("Water the plants", "Home", 1, 1),
+    ("Clean the oven", "Home", 3, 1),
+    ("Read 20 pages", "Learning", 2, 1),
+    ("Spanish lesson", "Learning", 2, 1),
+    ("Watch a Rust talk", "Learning", 2, 1),
+    ("Practise guitar", "Learning", 2, 1),
+    ("Call Gran", "Social", 1, 1),
+    ("Book dinner with friends", "Social", 1, 1),
+    ("Birthday card for Sam", "Social", 1, 1),
+    ("Reply to the group chat", "Social", 1, 1),
+];
+
+/// Deal `count` random tasks into a demo table (some in sets, some wrapped, some due soon),
+/// add a sample project and two habit goals the first time, and fill today's hand.
+pub fn demo_generate(conn: &Connection, now: NaiveDateTime, count: i64) -> R<Value> {
+    if !is_demo(conn) {
+        return Err(Err::Conflict("random tasks are only dealt in demo mode".into()));
+    }
+    let mut rng = rand::thread_rng();
+    let mut made = vec![];
+    for _ in 0..count.clamp(1, 40) {
+        let (title, area, effort, sets) = DEMO_TASKS[rng.gen_range(0..DEMO_TASKS.len())];
+        let mut b = json!({"title": title, "area": area, "effort": effort, "sets": sets});
+        if rng.gen_ratio(1, 3) {
+            b["due_date"] = json!(ds(now.date() + Duration::days(rng.gen_range(-3..7))));
+        }
+        let t = create_task(conn, &b, now)?;
+        let id = t["id"].as_i64().unwrap();
+        if rng.gen_ratio(2, 5) {
+            let ok: Vec<&str> = scoring::ENHANCEMENTS.iter().copied().filter(|e| enhancement_blocker(&t, e).is_none()).collect();
+            let e = ok[rng.gen_range(0..ok.len())];
+            conn.execute("UPDATE tasks SET enhancement=?1 WHERE id=?2", params![e, id])?;
+        }
+        if rng.gen_ratio(1, 6) {
+            let e = ["foil", "holo", "prism", "ghost"][rng.gen_range(0..4)];
+            conn.execute("UPDATE tasks SET edition=?1 WHERE id=?2", params![e, id])?;
+        }
+        made.push(id);
+    }
+    if kv_get(conn, "demo_seeded").is_none() {
+        create_project(conn, &json!({"title": "Repaint the spare room", "area": "Home", "effort": 2,
+            "steps": ["Buy paint and rollers", "Move the furniture", "First coat", "Second coat", "Put everything back"]}), now)?;
+        let end = ds(now.date() + Duration::weeks(8));
+        for (title, area, cadence, n) in [("Run twice a week", "Health", "weekly", 2), ("Eat an apple every day", "Health", "daily", 1)] {
+            create_goal(conn, &json!({"title": title, "area": area, "start_date": ds(now.date()), "end_date": end,
+                                      "cadence": cadence, "cadence_target": n}), now)?;
+        }
+        kv_set(conn, "demo_seeded", "1")?;
+    }
+    let drawn = hand_draw(conn, now.date(), None, None, false)?;
+    Ok(json!({"created": made.len(), "task_ids": made, "drawn": drawn["drawn"]}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1808,5 +2532,145 @@ mod tests {
         assert!(s["focus"]["xp"].as_f64().unwrap() >= 25.0); // effort 5 feeds Focus
         let r = radar(&c, now.date(), 30).unwrap();
         assert_eq!(r["axes"].as_array().unwrap().len(), 6);
+    }
+    #[test]
+    fn steel_sets_stay_in_hand_and_pay_out() {
+        let c = conn();
+        let now = dt(2026, 12, 8, 10);
+        let t = create_task(&c, &json!({"title": "Pull-ups", "area": "Health", "sets": 3, "effort": 1}), now).unwrap();
+        let id = t["id"].as_i64().unwrap();
+        // Steel needs sets; Glass needs a due date
+        let one = create_task(&c, &json!({"title": "x"}), now).unwrap();
+        assert!(patch_task(&c, one["id"].as_i64().unwrap(), &json!({"enhancement": "steel"}), now).is_err());
+        assert!(patch_task(&c, one["id"].as_i64().unwrap(), &json!({"enhancement": "glass"}), now).is_err());
+        patch_task(&c, id, &json!({"enhancement": "steel"}), now).unwrap();
+        hand_draw(&c, now.date(), Some(vec![id]), None, false).unwrap();
+        let coins0 = coins(&c);
+        let r1 = complete_task(&c, id, None, now).unwrap();
+        assert_eq!(r1["play"]["mult"], 2.0); // set 1: +1 Mult (90 chips total stays under the blind)
+        assert_eq!(get_task_row(&c, id).unwrap()["status"], "queued");
+        assert_eq!(hand_tasks(&c, now.date()).unwrap().len(), 1); // still in hand
+        complete_task(&c, id, None, now).unwrap();
+        let r3 = complete_task(&c, id, None, now).unwrap();
+        assert_eq!(r3["play"]["mult"], 4.0);
+        assert_eq!(r3["steel_bonus"], 1);
+        assert_eq!(get_task_row(&c, id).unwrap()["status"], "done");
+        let earned = coins(&c) - coins0;
+        assert_eq!(earned, 3 * scoring::base_coins(1) + 1);
+        // reopening undoes every set
+        reopen_task(&c, id, now).unwrap();
+        assert_eq!(coins(&c), coins0);
+        assert_eq!(get_task_row(&c, id).unwrap()["sets_done"], 0);
+    }
+
+    #[test]
+    fn glass_shatters_when_late() {
+        let c = conn();
+        let now = dt(2026, 12, 8, 10);
+        let t = create_task(&c, &json!({"title": "Book dentist", "due_date": "2026-12-01", "enhancement": "glass"}), now).unwrap();
+        let id = t["id"].as_i64().unwrap();
+        let r = complete_task(&c, id, None, now).unwrap();
+        assert_eq!(r["play"]["mult"], 1.0);
+        assert!(get_task_row(&c, id).unwrap()["enhancement"].is_null());
+    }
+
+    #[test]
+    fn packs_buff_task_cards_and_areas() {
+        let c = conn();
+        let now = dt(2026, 12, 8, 10);
+        kv_set(&c, "coins", "50").unwrap();
+        let t = create_task(&c, &json!({"title": "Read", "area": "Learning"}), now).unwrap();
+        let id = t["id"].as_i64().unwrap();
+        shop_state(&c, now.date()).unwrap();
+        c.execute("UPDATE shop_packs SET kind='tuneup', size='normal', price=4 WHERE slot=0", []).unwrap();
+        c.execute("UPDATE shop_packs SET kind='almanac', size='mega', price=8 WHERE slot=1", []).unwrap();
+        let p = pack_buy(&c, now.date(), 0).unwrap();
+        assert_eq!(coins(&c), 46);
+        let opts = p["open_pack"]["options"].as_array().unwrap().clone();
+        assert_eq!(opts.len(), 3);
+        // can't buy a second pack while one is open
+        assert!(pack_buy(&c, now.date(), 1).is_err());
+        let i = opts.iter().position(|o| o["enhancement"] != "steel" && o["enhancement"] != "glass").unwrap();
+        assert!(pack_choose(&c, now, i, &json!({})).is_err()); // tools need a task
+        pack_choose(&c, now, i, &json!({"task_id": id})).unwrap();
+        assert_eq!(get_task_row(&c, id).unwrap()["enhancement"], opts[i]["enhancement"]);
+        assert!(pack_state(&c).unwrap().is_null());
+        // mega almanac: keep two area pages
+        let p = pack_buy(&c, now.date(), 1).unwrap();
+        assert_eq!(p["open_pack"]["picks_left"], 2);
+        pack_choose(&c, now, 0, &json!({})).unwrap();
+        assert!(pack_choose(&c, now, 0, &json!({})).is_err()); // taken
+        pack_choose(&c, now, 1, &json!({})).unwrap();
+        let levels: i64 = c.query_row("SELECT SUM(level) FROM areas", [], |r| r.get(0)).unwrap();
+        assert_eq!(levels, 2);
+    }
+
+    #[test]
+    fn ghost_jokers_take_no_slot_and_editions_survive_reorder() {
+        let c = conn();
+        for (i, id) in ["early_bird", "night_owl", "big_fish", "small_wins", "iron_body"].iter().enumerate() {
+            c.execute("INSERT INTO owned_jokers(slot,joker_id,edition) VALUES(?1,?2,?3)", params![i as i64, id, if i == 0 { Some("foil") } else { None }]).unwrap();
+        }
+        assert!(check_joker_room(&c, None).is_err());
+        assert!(check_joker_room(&c, Some("ghost")).is_ok());
+        add_joker(&c, "midas", Some("ghost")).unwrap();
+        assert_eq!(joker_slots(&c), 6);
+        let order: Vec<String> = ["midas", "night_owl", "big_fish", "small_wins", "iron_body", "early_bird"].iter().map(|s| s.to_string()).collect();
+        jokers_reorder(&c, &order).unwrap();
+        let ed: Option<String> = c.query_row("SELECT edition FROM owned_jokers WHERE joker_id='early_bird'", [], |r| r.get(0)).unwrap();
+        assert_eq!(ed.as_deref(), Some("foil"));
+        shop_sell(&c, 0).unwrap();
+        let ed: Option<String> = c.query_row("SELECT edition FROM owned_jokers WHERE joker_id='early_bird'", [], |r| r.get(0)).unwrap();
+        assert_eq!(ed.as_deref(), Some("foil"));
+    }
+
+    #[test]
+    fn habit_goals_count_check_ins_and_streaks() {
+        let c = conn();
+        let mon = dt(2026, 11, 30, 9); // a Monday
+        let g = create_goal(&c, &json!({"title": "Run twice a week", "area": "Health", "start_date": "2026-11-23", "end_date": "2027-01-31",
+                                        "cadence": "weekly", "cadence_target": 2}), mon).unwrap();
+        let id = g["id"].as_i64().unwrap();
+        // last week: two runs
+        goal_checkin(&c, id, dt(2026, 11, 24, 9)).unwrap();
+        goal_checkin(&c, id, dt(2026, 11, 27, 9)).unwrap();
+        // this week: one so far, and only once a day
+        let r = goal_checkin(&c, id, mon).unwrap();
+        assert!(r["play"]["score"].as_i64().unwrap() > 0);
+        assert!(goal_checkin(&c, id, mon).is_err());
+        let h = &get_goal(&c, id, mon.date()).unwrap()["habit"];
+        assert_eq!((h["count"].as_i64(), h["done"].as_bool(), h["streak"].as_i64()), (Some(1), Some(false), Some(1)));
+        goal_checkin(&c, id, dt(2026, 12, 2, 9)).unwrap();
+        let h = &get_goal(&c, id, dt(2026, 12, 2, 9).date()).unwrap()["habit"];
+        assert_eq!((h["done"].as_bool(), h["streak"].as_i64()), (Some(true), Some(2)));
+        // undo takes the score back
+        let coins0 = coins(&c);
+        goal_checkin_undo(&c, id, dt(2026, 12, 2, 9).date()).unwrap();
+        assert!(coins(&c) < coins0);
+        // a weekly habit can't ask for more than 7
+        assert!(patch_goal(&c, id, &json!({"cadence_target": 8}), mon).is_err());
+        // daily habit
+        let a = create_goal(&c, &json!({"title": "Apple", "start_date": "2026-11-30", "end_date": "2027-01-31", "cadence": "daily"}), mon).unwrap();
+        let aid = a["id"].as_i64().unwrap();
+        goal_checkin(&c, aid, mon).unwrap();
+        assert!(goal_checkin(&c, aid, mon).is_err());
+        assert_eq!(get_goal(&c, aid, mon.date()).unwrap()["habit"]["done"], true);
+    }
+
+    #[test]
+    fn demo_money_is_limitless_and_deals_tasks() {
+        let c = conn();
+        let now = dt(2026, 12, 8, 10);
+        assert!(demo_generate(&c, now, 5).is_err()); // not a demo table
+        kv_set(&c, "demo", "1").unwrap();
+        let r = demo_generate(&c, now, 8).unwrap();
+        assert_eq!(r["created"], 8);
+        assert_eq!(coins(&c), DEMO_COINS);
+        assert!(!hand_tasks(&c, now.date()).unwrap().is_empty());
+        shop_state(&c, now.date()).unwrap();
+        shop_buy(&c, now.date(), 0).unwrap();
+        assert_eq!(coins(&c), DEMO_COINS);
+        let goals = list_goals(&c, now.date()).unwrap();
+        assert_eq!(goals.as_array().unwrap().iter().filter(|g| !g["habit"].is_null()).count(), 2);
     }
 }

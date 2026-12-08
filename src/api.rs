@@ -74,7 +74,9 @@ async fn auth_mw(State(st): State<Shared>, req: Request, next: Next) -> Response
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|s| s.trim().to_string());
-    let scope = token.and_then(|t| auth::verify_key(&db!(st), &t));
+    // keys live in the real database, also for requests to the demo table
+    let keys = st.keys.clone().unwrap_or_else(|| st.clone());
+    let scope = token.and_then(|t| auth::verify_key(&db!(keys), &t));
     match scope {
         None => (StatusCode::UNAUTHORIZED, Json(json!({"error": "missing or invalid API key (Authorization: Bearer <key>)"}))).into_response(),
         Some(s) if s == "read" && !matches!(*req.method(), Method::GET | Method::HEAD) => {
@@ -232,6 +234,44 @@ async fn shop_sell(State(st): State<Shared>, Json(b): Json<Value>) -> Res {
 async fn shop_reroll(State(st): State<Shared>) -> Res {
     ok(tx(&st, |c| svc::shop_reroll(c, today()))?)
 }
+async fn pack_buy(State(st): State<Shared>, Json(b): Json<Value>) -> Res {
+    let slot = b["slot"].as_i64().ok_or(Err::Bad("slot required".into()))?;
+    ok(tx(&st, |c| svc::pack_buy(c, today(), slot))?)
+}
+async fn pack_get(State(st): State<Shared>) -> Res {
+    ok(json!({"open_pack": svc::pack_state(&db!(st))?}))
+}
+async fn pack_choose(State(st): State<Shared>, Json(b): Json<Value>) -> Res {
+    let i = b["index"].as_u64().ok_or(Err::Bad("index required".into()))? as usize;
+    ok(tx(&st, |c| svc::pack_choose(c, now(), i, &b))?)
+}
+async fn pack_skip(State(st): State<Shared>) -> Res {
+    ok(tx(&st, |c| svc::pack_skip(c))?)
+}
+async fn goal_checkin(State(st): State<Shared>, Path(id): Path<i64>) -> Res {
+    ok(tx(&st, |c| svc::goal_checkin(c, id, now()))?)
+}
+async fn goal_checkin_undo(State(st): State<Shared>, Path(id): Path<i64>) -> Res {
+    ok(tx(&st, |c| svc::goal_checkin_undo(c, id, today()))?)
+}
+async fn demo_deal(State(st): State<Shared>, body: Option<Json<Value>>) -> Res {
+    let n = body.and_then(|b| b.0.get("count").and_then(|v| v.as_i64())).unwrap_or(12);
+    ok(tx(&st, |c| svc::demo_generate(c, now(), n))?)
+}
+/// Wipe the demo table and start it fresh. Only the demo state has a path, so the real
+/// database can never be reset this way.
+async fn demo_reset(State(st): State<Shared>) -> Res {
+    let path = st.demo_path.clone().ok_or(Err::Conflict("only the demo table can be reset".into()))?;
+    let mut conn = db!(st);
+    let fresh = rusqlite::Connection::open_in_memory()?;
+    drop(std::mem::replace(&mut *conn, fresh)); // close the file before removing it
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path}{suffix}"));
+    }
+    *conn = crate::db::open_demo(&path)?;
+    ok(json!({"reset": true}))
+}
+
 async fn jokers_get(State(st): State<Shared>) -> Res {
     ok(svc::jokers_state(&db!(st))?)
 }
@@ -304,6 +344,14 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/score/today", "Today's score, blind and plays"),
     ("get", "/score/history", "Daily totals (?days=30)"),
     ("post", "/settings", "Set hand_size"),
+    ("post", "/shop/packs/buy", "Buy and open a booster pack (slot)"),
+    ("get", "/shop/pack", "The pack being opened, if any"),
+    ("post", "/shop/pack/choose", "Take a card from the open pack (index; task_id for tools, Echo and Let Go; source_id for Echo)"),
+    ("post", "/shop/pack/skip", "Close the open pack, leaving the rest"),
+    ("post", "/goals/{id}/checkin", "Tick off a habit goal for today (scores like a card)"),
+    ("post", "/goals/{id}/checkin/undo", "Undo today's latest check-in"),
+    ("post", "/demo/deal", "Demo table only (/api/v1/demo/...): deal random tasks (count) and fill the hand"),
+    ("post", "/demo/reset", "Demo table only: wipe it and start fresh"),
 ];
 
 async fn openapi() -> Res {
@@ -325,8 +373,23 @@ async fn guide() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], GUIDE)
 }
 
-pub fn router(st: Shared) -> Router {
-    let protected = Router::new()
+/// The real table lives at /api/v1. The demo table is the same API at /api/v1/demo, backed by
+/// its own database where money is limitless, plus /deal and /reset. Both use the real API keys.
+pub fn router(st: Shared, demo: Shared) -> Router {
+    let demo_api = routes(demo.clone())
+        .route("/deal", post(demo_deal))
+        .route("/reset", post(demo_reset))
+        .layer(middleware::from_fn_with_state(demo.clone(), auth_mw))
+        .with_state(demo);
+    let real_api = routes(st.clone()).layer(middleware::from_fn_with_state(st.clone(), auth_mw)).with_state(st);
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .nest("/api/v1/demo", demo_api)
+        .nest("/api/v1", real_api)
+}
+
+fn routes(_st: Shared) -> Router<Shared> {
+    Router::new()
         .route("/today", get(today_get))
         .route("/tasks", get(tasks_list).post(task_create))
         .route("/tasks/:id", get(task_get).patch(task_patch))
@@ -364,11 +427,12 @@ pub fn router(st: Shared) -> Router {
         .route("/score/today", get(score_today))
         .route("/score/history", get(score_history))
         .route("/settings", post(settings))
+        .route("/shop/packs/buy", post(pack_buy))
+        .route("/shop/pack", get(pack_get))
+        .route("/shop/pack/choose", post(pack_choose))
+        .route("/shop/pack/skip", post(pack_skip))
+        .route("/goals/:id/checkin", post(goal_checkin))
+        .route("/goals/:id/checkin/undo", post(goal_checkin_undo))
         .route("/openapi.json", get(openapi))
         .route("/guide", get(guide))
-        .layer(middleware::from_fn_with_state(st.clone(), auth_mw));
-    Router::new()
-        .route("/api/v1/health", get(health))
-        .nest("/api/v1", protected)
-        .with_state(st)
 }
