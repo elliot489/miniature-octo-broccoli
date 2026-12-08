@@ -3,7 +3,12 @@ import Security
 
 /// Stores the API key in the login keychain.
 enum Keychain {
-    private static let service = "BlindAndBloom.api-key"
+    /// The shipping app keeps its original item; other builds (e.g. a .test bundle id) get their own,
+    /// so a test copy can never overwrite the real key.
+    private static let service: String = {
+        let id = Bundle.main.bundleIdentifier ?? "com.elliot489.BlindAndBloom"
+        return id == "com.elliot489.BlindAndBloom" ? "BlindAndBloom.api-key" : "\(id).api-key"
+    }()
 
     static func read() -> String? {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
