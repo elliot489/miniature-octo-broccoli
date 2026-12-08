@@ -164,9 +164,12 @@ struct BlindPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             Label2("Small blind · Ante \(ante)")
             Text(Dates.weekday(store.today?.date)).font(theme.heading(22)).padding(.top, 4)
+            // One line always: big scores switch to 1.735e3 and shrink to fit the rail.
             HStack(alignment: .lastTextBaseline, spacing: 6) {
-                Text("\(total)").font(theme.display(96)).contentTransition(.numericText())
-                Text("/ \(target)").font(theme.display(28)).foregroundStyle(theme.dim)
+                Text(Num.score(total)).font(theme.display(96)).contentTransition(.numericText())
+                    .lineLimit(1).minimumScaleFactor(0.3).layoutPriority(1)
+                Text("/ " + Num.score(target)).font(theme.display(28)).foregroundStyle(theme.dim)
+                    .lineLimit(1).fixedSize()
             }
             .padding(.top, 18)
             .animation(.spring, value: total)
@@ -186,9 +189,9 @@ struct BlindPanel: View {
                     Text("Blind beaten") + Text(store.isOpen(.shop) ? " · +$\(score?.blind.reward ?? 0)" : "").foregroundColor(theme.gold)
                 } else if store.isOpen(.shop) {
                     Text("Beat it for ") + Text("$\(score?.blind.reward ?? 0)").foregroundColor(theme.gold).bold()
-                        + Text(" · \(target - total) to go")
+                        + Text(" · " + Num.score(target - total) + " to go")
                 } else {
-                    Text("\(target - total) to go")
+                    Text(Num.score(target - total) + " to go")
                 }
             }
             .font(.system(size: 14))
@@ -204,9 +207,16 @@ struct ScoreEquation: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
-        let selected = store.openHand.first { $0.id == store.selectedCard }
+        let picked = store.selectedOpen
+        let selected = picked.count == 1 ? picked.first : nil
         VStack(alignment: .leading, spacing: 10) {
-            if let t = selected {
+            if picked.count > 1 {
+                Label2("\(picked.count) cards selected")
+                row(chips: Double(picked.reduce(0) { $0 + $1.baseChips }), mult: 1, total: nil)
+                Text("Base chips before jokers. Each card scores on its own when you play.")
+                    .font(.system(size: 13)).foregroundStyle(theme.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let t = selected {
                 Label2("Selected card scores")
                 row(chips: Double(t.baseChips), mult: 1, total: nil)
                 Text("Effort \(t.effort) · jokers fire left to right when you play")
@@ -223,7 +233,7 @@ struct ScoreEquation: View {
                 .font(.system(size: 13)).foregroundStyle(theme.dim)
             } else {
                 Label2("Selected card scores")
-                Text("Pick a card. Effort sets its chips (1 = 10, 2 = 20, 3 = 35, 4 = 55, 5 = 80), and jokers add mult.")
+                Text("Pick one or more cards. Effort sets its chips (1 = 10, 2 = 20, 3 = 35, 4 = 55, 5 = 80), and jokers add mult.")
                     .font(.system(size: 13)).foregroundStyle(theme.dim)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -249,7 +259,7 @@ struct ScoreEquation: View {
                 .accessibilityLabel("times \(fmt(mult)) mult")
             if let total {
                 Text("=").foregroundStyle(theme.dim).font(.system(size: 18))
-                Text("\(total)").font(theme.display(30))
+                Text(Num.score(total)).font(theme.display(30)).lineLimit(1).minimumScaleFactor(0.5)
             }
         }
     }

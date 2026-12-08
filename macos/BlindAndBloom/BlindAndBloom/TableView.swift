@@ -75,25 +75,23 @@ struct HandFan: View {
         HStack(spacing: -12) {
             ForEach(Array(cards.enumerated()), id: \.element.id) { i, task in
                 let off = Double(i) - Double(n - 1) / 2
-                PlayingCard(task: task, width: cardW, selected: store.selectedCard == task.id)
+                let isSel = store.selectedCards.contains(task.id)
+                PlayingCard(task: task, width: cardW, selected: isSel)
                     .rotationEffect(.degrees(off * 5.5), anchor: UnitPoint(x: 0.5, y: 1.2))
                     .offset(y: CGFloat(off * off) * 6)
-                    .zIndex(store.selectedCard == task.id ? 10 : Double(i))
+                    .zIndex(isSel ? 10 + Double(i) : Double(i))
                     .onTapGesture(count: 2) { Task { await store.play(task) } }
                     .onTapGesture {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                            store.selectedCard = store.selectedCard == task.id ? nil : task.id
-                        }
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { store.toggleSelected(task.id) }
                     }
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityAddTraits(store.selectedCard == task.id ? .isSelected : [])
-                    .accessibilityAction {
-                        store.selectedCard = store.selectedCard == task.id ? nil : task.id
-                    }
+                    .accessibilityAddTraits(isSel ? .isSelected : [])
+                    .accessibilityAction { store.toggleSelected(task.id) }
                     .accessibilityAction(named: "Play card") { Task { await store.play(task) } }
                     .contextMenu {
                         Button("Play card") { Task { await store.play(task) } }
                         Button("Return to queue") { Task { await store.returnCard(task.id) } }
+                        Button("Select all cards") { store.selectAll() }
                         Divider()
                         Button("Drop") { Task { await store.drop(task) } }
                     }
@@ -171,31 +169,43 @@ struct HandActions: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
-        let sel = store.openHand.first { $0.id == store.selectedCard }
+        let n = store.selectedOpen.count
+        let all = n == store.openHand.count && n > 0
         HStack(spacing: 12) {
             Button {
-                if let s = sel { Task { await store.returnCard(s.id) } }
+                if all { store.selectedCards = [] } else { store.selectAll() }
             } label: {
-                Text("Return").font(.system(size: 15, weight: .semibold))
+                Text(all ? "Clear" : "Select all").font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.dim)
+                    .padding(.horizontal, 14).padding(.vertical, 14)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("a", modifiers: [.command, .shift])
+            .help("Select every card in the hand (Shift-Command-A)")
+
+            Button {
+                Task { await store.returnSelected() }
+            } label: {
+                Text(n > 1 ? "Return \(n)" : "Return").font(.system(size: 15, weight: .semibold))
                     .padding(.horizontal, 34).padding(.vertical, 14)
                     .background(RoundedRectangle(cornerRadius: 12).fill(theme.secondary))
             }
             .buttonStyle(.plain)
-            .disabled(sel == nil)
-            .opacity(sel == nil ? 0.5 : 1)
+            .disabled(n == 0)
+            .opacity(n == 0 ? 0.5 : 1)
 
             Button {
-                if let s = sel { Task { await store.play(s) } }
+                Task { await store.playSelected() }
             } label: {
-                Text("Play card").font(.system(size: 15, weight: .semibold))
+                Text(n > 1 ? "Play \(n) cards" : "Play card").font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(theme.accentInk)
                     .padding(.horizontal, 34).padding(.vertical, 14)
                     .background(RoundedRectangle(cornerRadius: 12).fill(theme.accent))
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.return, modifiers: [])
-            .disabled(sel == nil)
-            .opacity(sel == nil ? 0.5 : 1)
+            .disabled(n == 0)
+            .opacity(n == 0 ? 0.5 : 1)
         }
     }
 }
@@ -398,7 +408,7 @@ struct PlayedToday: View {
                             Button("Undo") { Task { await store.reopen(ref) } }
                                 .buttonStyle(.plain).foregroundStyle(theme.accent)
                         } else {
-                            Text("\(p.score)").font(theme.heading(15))
+                            Text(Num.score(p.score)).font(theme.heading(15))
                         }
                     }
                     .font(.system(size: 14))
@@ -459,23 +469,26 @@ struct Stripes: Shape {
 
 struct ScorePop: View {
     @Environment(\.theme) private var theme
-    var result: CompleteResult
+    var result: ScorePopData
 
     func fmt(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v) }
 
     var body: some View {
         VStack(spacing: 10) {
             HStack(spacing: 14) {
-                Text(fmt(result.play.chips)).foregroundStyle(theme.chipsLight)
-                Text("×").foregroundStyle(theme.dim)
-                Text(fmt(result.play.mult)).foregroundStyle(theme.multLight)
-                Text("=").foregroundStyle(theme.dim)
-                Text("+\(result.play.score)")
+                if let chips = result.chips, let mult = result.mult {
+                    Text(fmt(chips)).foregroundStyle(theme.chipsLight)
+                    Text("×").foregroundStyle(theme.dim)
+                    Text(fmt(mult)).foregroundStyle(theme.multLight)
+                    Text("=").foregroundStyle(theme.dim)
+                }
+                Text("+" + Num.score(result.score))
             }
             .font(theme.display(64))
-            Text(result.play.label).font(.system(size: 15)).foregroundStyle(theme.dim)
-            if result.play.coins > 0 {
-                Text("+$\(result.play.coins)").font(theme.display(24)).foregroundStyle(theme.gold)
+            .lineLimit(1)
+            Text(result.label).font(.system(size: 15)).foregroundStyle(theme.dim)
+            if result.coins > 0 {
+                Text("+$\(result.coins)").font(theme.display(24)).foregroundStyle(theme.gold)
             }
         }
         .padding(.horizontal, 40).padding(.vertical, 26)

@@ -269,3 +269,19 @@ enum Dates {
         return f.string(from: d)
     }
 }
+
+enum Num {
+    /// Scores: plain below 1,000, scientific from 1,000 up (1735 -> "1.735e3", 2000 -> "2e3").
+    /// Never uses thousands separators, so the number stays one compact token.
+    static func score(_ n: Int) -> String {
+        let a = abs(n)
+        guard a >= 1000 else { return String(n) }
+        var e = Int(floor(log10(Double(a))))
+        var m = (Double(a) / pow(10, Double(e)) * 1000).rounded() / 1000
+        if m >= 10 { m /= 10; e += 1 }
+        var s = String(format: "%.3f", m)
+        while s.hasSuffix("0") { s.removeLast() }
+        if s.hasSuffix(".") { s.removeLast() }
+        return (n < 0 ? "-" : "") + s + "e" + String(e)
+    }
+}
