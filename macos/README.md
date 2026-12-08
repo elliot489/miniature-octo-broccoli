@@ -1,0 +1,25 @@
+# Blind & Bloom for macOS
+
+A native SwiftUI client for the balatro-todo server, built on the Felt Table design. It talks only to the JSON API (`/api/v1`), so the server stays the single source of truth and Claude can keep editing the same data.
+
+## Run it
+
+1. Start the server (`~/.config/balatro-todo/start.sh`, or `./target/release/balatro-todo serve`).
+2. Make a key for the app: `./target/release/balatro-todo key create --name mac --scope write`.
+3. Open `macos/BlindAndBloom/BlindAndBloom.xcodeproj` in Xcode 16 or later and press Run (macOS 14+).
+4. Enter the server address (default `http://127.0.0.1:8787`) and the key. The key is kept in the login keychain.
+
+The project signs ad hoc (`CODE_SIGN_IDENTITY = -`) so it runs without a developer account. To keep a copy in Applications, use Product > Archive, or copy the built app from Products.
+
+## What's in it
+
+- **Table**: the blind as the hero, the hand fanned on the felt, Play and Return, the deck to draw from, played cards as a slim pile with undo, quick add, jokers, projects and goals.
+- **Plan**: the queue (drag to reorder, draw, top, split, edit, drop with undo), projects as decks of steps, and goals (tasks-only or number-based with baseline and final tests).
+- **Shop**: buy, sell, reroll and reorder jokers.
+- **You**: table style (Felt, Vice Nights, Vice Day, or Day by day and Nights after dark), stats with the radar, badges, hand size and the server connection.
+
+Goals are open from the start. The rest appears as you play, following the UX review: scoring after your first card, the Shop and jokers after your first beaten blind, Projects at ten queued cards (or a task with three subtasks), Stats after a week, Badges with the first one earned. You > "Show every feature now" skips the reveal.
+
+## Fonts
+
+Fraunces (Felt numbers and headings), Anton (Vice numbers) and DM Sans (Vice headings) are bundled as static instances under the SIL Open Font License; see `macos/BlindAndBloom/Licenses`. Body text uses the system font.
