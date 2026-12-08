@@ -79,6 +79,8 @@ struct YouView: View {
                         let hs = store.today?.handSize ?? 5
                         Stepper("Hand size: \(hs) cards", onIncrement: { Task { await store.setHandSize(min(15, hs + 1)) } },
                                 onDecrement: { Task { await store.setHandSize(max(1, hs - 1)) } })
+                        Toggle("Sound effects (Neon Drive)", isOn: $store.soundsOn)
+                            .toggleStyle(.switch)
                         Toggle("Show every feature now (skip the gradual reveal)", isOn: $store.showEverything)
                             .toggleStyle(.switch)
                     }

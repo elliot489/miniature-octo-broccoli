@@ -20,6 +20,10 @@ The project signs ad hoc (`CODE_SIGN_IDENTITY = -`) so it runs without a develop
 
 Goals are open from the start. The rest appears as you play, following the UX review: scoring after your first card, the Shop and jokers after your first beaten blind, Projects at ten queued cards (or a task with three subtasks), Stats after a week, Badges with the first one earned. You > "Show every feature now" skips the reveal.
 
+## Sounds
+
+The Neon Drive set (80s synthwave): a soft pluck when you pick a card, a deal when you draw, a stab when you play, a rising note for each joker that fires (each one a step higher than the last), a riser when a blind streak of three or more days is running, and a fanfare when you beat the blind. They're synthesised by `macos/sounds/neon_drive.py` (numpy) and bundled as .m4a. Turn them off in You > Settings.
+
 ## Fonts
 
 Fraunces (Felt numbers and headings), Anton (Vice numbers) and DM Sans (Vice headings) are bundled as static instances under the SIL Open Font License; see `macos/BlindAndBloom/Licenses`. Body text uses the system font.
