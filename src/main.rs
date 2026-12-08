@@ -9,13 +9,12 @@ use std::sync::{Arc, Mutex};
 
 pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
-    pub web_password: Option<String>,
 }
 pub type Shared = Arc<AppState>;
 
 fn usage() -> ! {
     eprintln!(
-        "balatro-todo\n\n  serve                          run the server\n  key create --name N [--scope read|write]\n  key list\n  key revoke ID\n\nEnv: BT_DB (default balatro.db), BT_BIND (default 127.0.0.1:8787; use your tailscale IP), BT_PASSWORD (web UI login)"
+        "balatro-todo\n\n  serve                          run the server\n  key create --name N [--scope read|write]\n  key list\n  key revoke ID\n\nEnv: BT_DB (default balatro.db), BT_BIND (default 127.0.0.1:8787; the web UI has no login, so keep it on localhost)"
     );
     std::process::exit(2)
 }
@@ -52,11 +51,7 @@ async fn main() {
         }
         Some("serve") | None => {
             let bind = std::env::var("BT_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into());
-            let pw = std::env::var("BT_PASSWORD").ok().filter(|s| !s.is_empty());
-            if pw.is_none() {
-                eprintln!("warning: BT_PASSWORD not set, so the web UI login is disabled (the API still works with keys)");
-            }
-            let state = Arc::new(AppState { db: Mutex::new(conn), web_password: pw });
+            let state = Arc::new(AppState { db: Mutex::new(conn) });
             let app = api::router(state.clone()).merge(web::router(state));
             let listener = tokio::net::TcpListener::bind(&bind).await.unwrap_or_else(|e| panic!("bind {bind}: {e}"));
             println!("listening on http://{bind}  (db: {dbp})");

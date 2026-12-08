@@ -47,26 +47,3 @@ pub fn revoke_key(conn: &Connection, id: i64) -> rusqlite::Result<usize> {
         params![Local::now().naive_local().format("%Y-%m-%dT%H:%M:%S").to_string(), id],
     )
 }
-
-pub fn new_session(conn: &Connection) -> rusqlite::Result<String> {
-    let t = random_token("s_");
-    conn.execute(
-        "INSERT INTO sessions(token_hash,created_at) VALUES(?1,?2)",
-        params![sha(&t), Local::now().naive_local().format("%Y-%m-%dT%H:%M:%S").to_string()],
-    )?;
-    Ok(t)
-}
-
-pub fn session_ok(conn: &Connection, token: &str) -> bool {
-    conn.query_row("SELECT 1 FROM sessions WHERE token_hash=?1", [sha(token)], |_| Ok(())).is_ok()
-}
-
-pub fn end_session(conn: &Connection, token: &str) {
-    let _ = conn.execute("DELETE FROM sessions WHERE token_hash=?1", [sha(token)]);
-}
-
-/// Constant-time-ish comparison for the web password.
-pub fn pw_eq(a: &str, b: &str) -> bool {
-    let (x, y) = (sha(a), sha(b));
-    x.bytes().zip(y.bytes()).fold(0u8, |acc, (p, q)| acc | (p ^ q)) == 0
-}

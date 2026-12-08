@@ -1,7 +1,7 @@
 //! Domain logic shared by the JSON API and the web UI.
 
 use crate::db::*;
-use crate::scoring::{self, Agg, Joker, JokerDef, PlayCtx, PlayKind, Recur};
+use crate::scoring::{self, Agg, Joker, JokerDef, PlayCtx};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use rand::seq::SliceRandom;
 use rusqlite::{params, Connection};
@@ -137,10 +137,18 @@ pub fn patch_area(conn: &Connection, id: i64, b: &Value) -> R<Value> {
 
 // ================================================================ tasks
 
-const TASK_SQL: &str = "SELECT t.*, a.name AS area,
+const TASK_SQL: &str = "SELECT t.*, a.name AS area, pj.title AS project,
    (SELECT COUNT(*) FROM tasks c WHERE c.parent_id=t.id AND c.status='queued') AS open_children,
    (SELECT COUNT(*) FROM tasks c WHERE c.parent_id=t.id AND c.status!='dropped') AS children
-   FROM tasks t LEFT JOIN areas a ON a.id=t.area_id";
+   FROM tasks t LEFT JOIN areas a ON a.id=t.area_id LEFT JOIN projects pj ON pj.id=t.project_id";
+
+/// Steps that wait their turn: in an in-order project, every open step after the first,
+/// and every step of a project that is not active.
+const LOCKED_STEP: &str = "(t.project_id IS NOT NULL AND (
+     EXISTS(SELECT 1 FROM projects p WHERE p.id=t.project_id AND p.status!='active')
+  OR EXISTS(SELECT 1 FROM projects p JOIN tasks s ON s.project_id=p.id
+            WHERE p.id=t.project_id AND p.in_order=1 AND s.status='queued' AND s.id!=t.id
+              AND (s.step_rank<t.step_rank OR (s.step_rank=t.step_rank AND s.id<t.id)))))";
 
 fn log_event(conn: &Connection, task: i64, now: NaiveDateTime, kind: &str, detail: impl Into<String>) -> R<()> {
     conn.execute(
@@ -191,7 +199,30 @@ pub fn task_path(conn: &Connection, id: i64) -> Vec<String> {
         }
     }
     path.reverse();
+    // the root task's project, if any, heads the path
+    let root = conn
+        .query_row(
+            "SELECT p.title FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1",
+            [path_root_id(conn, id).unwrap_or(id)],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    if let Some(p) = root {
+        path.insert(0, p);
+    }
     path
+}
+
+fn path_root_id(conn: &Connection, id: i64) -> Option<i64> {
+    let mut cur = id;
+    for _ in 0..50 {
+        match conn.query_row("SELECT parent_id FROM tasks WHERE id=?1", [cur], |r| r.get::<_, Option<i64>>(0)) {
+            Ok(Some(p)) => cur = p,
+            Ok(None) => return Some(cur),
+            Err(_) => return None,
+        }
+    }
+    Some(cur)
 }
 
 fn is_descendant(conn: &Connection, node: i64, ancestor: i64) -> bool {
@@ -255,10 +286,20 @@ pub fn create_task(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Value>
     if !(1..=5).contains(&effort) {
         return bad("effort must be 1-5");
     }
+    let project = opt_i64(b, "project_id")?;
+    if let Some(p) = project {
+        if parent.is_some() {
+            return bad("a project step cannot also have a parent task");
+        }
+        get_project_row(conn, p)?;
+    }
     let mut area = area_id(conn, b.get("area"))?;
     if area.is_none() {
         if let Some(p) = parent {
             area = conn.query_row("SELECT area_id FROM tasks WHERE id=?1", [p], |r| r.get(0)).unwrap_or(None);
+        }
+        if let Some(p) = project {
+            area = conn.query_row("SELECT area_id FROM projects WHERE id=?1", [p], |r| r.get(0)).unwrap_or(None);
         }
     }
     let mut goal = opt_i64(b, "goal_id")?;
@@ -303,6 +344,12 @@ pub fn create_task(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Value>
         ],
     )?;
     let id = conn.last_insert_rowid();
+    if let Some(p) = project {
+        let step: f64 = conn.query_row("SELECT COALESCE(MAX(step_rank),0)+1 FROM tasks WHERE project_id=?1", [p], |r| r.get(0))?;
+        conn.execute("UPDATE tasks SET project_id=?1, step_rank=?2 WHERE id=?3", params![p, step, id])?;
+        // adding a step reopens a cleared project
+        conn.execute("UPDATE projects SET status='active', completed_at=NULL WHERE id=?1 AND status='completed'", [p])?;
+    }
     log_event(conn, id, now, "created", &title)?;
     if let Some((g, _, _)) = anchor {
         reanchor(conn, g)?;
@@ -445,6 +492,12 @@ pub fn drop_task(conn: &Connection, id: i64, cascade: bool, now: NaiveDateTime) 
         conn.execute("UPDATE tasks SET status='dropped' WHERE id=?1 AND status='queued'", [i])?;
         log_event(conn, i, now, "dropped", "")?;
     }
+    if let Some(p) = t["project_id"].as_i64() {
+        // dropping the last open step closes the project, without the clear bonus
+        if open_steps(conn, p)? == 0 && done_steps(conn, p)? > 0 {
+            conn.execute("UPDATE projects SET status='completed', completed_at=?1 WHERE id=?2 AND status='active'", params![ts(now), p])?;
+        }
+    }
     get_task_row(conn, id)
 }
 
@@ -490,10 +543,13 @@ pub fn list_tasks(conn: &Connection, status: Option<&str>, goal: Option<i64>, pa
     Ok(json!(query_json(conn, &sql, &refs)?))
 }
 
-/// Nested project view of everything not dropped (or including dropped).
+/// Nested view of every task outside projects (projects have their own view).
 pub fn task_tree(conn: &Connection, include_dropped: bool) -> R<Value> {
     let rows = query_json(conn, &format!("{TASK_SQL} ORDER BY t.queue_rank"), &[])?;
-    let rows: Vec<Value> = rows.into_iter().filter(|r| include_dropped || r["status"] != "dropped").collect();
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .filter(|r| (include_dropped || r["status"] != "dropped") && r["project_id"].is_null())
+        .collect();
     fn build(rows: &[Value], parent: Option<i64>) -> Vec<Value> {
         rows.iter()
             .filter(|r| r["parent_id"].as_i64() == parent)
@@ -513,7 +569,7 @@ pub fn task_tree(conn: &Connection, include_dropped: bool) -> R<Value> {
 /// Actionable queue: ready tasks by rank first, then future-scheduled by date.
 pub fn queue(conn: &Connection, today: NaiveDate, include_parents: bool) -> R<Value> {
     let t = ds(today);
-    let mut rows = query_json(conn, &format!("{TASK_SQL} WHERE t.status='queued' ORDER BY t.queue_rank"), &[])?;
+    let mut rows = query_json(conn, &format!("{TASK_SQL} WHERE t.status='queued' AND NOT {LOCKED_STEP} ORDER BY t.queue_rank"), &[])?;
     if !include_parents {
         rows.retain(|r| r["open_children"].as_i64() == Some(0));
     }
@@ -856,7 +912,7 @@ fn aggregate(conn: &Connection) -> Agg {
         blinds_beaten: q("SELECT COUNT(*) FROM blinds WHERE beaten_at IS NOT NULL"),
         ante: kv_i64(conn, "ante", 1),
         best_blind_streak: kv_i64(conn, "best_blind_streak", 0),
-        best_habit_streak: kv_i64(conn, "best_habit_streak", 0),
+        projects_completed: q("SELECT COUNT(*) FROM projects WHERE status='completed'"),
         jokers_owned: q("SELECT COUNT(*) FROM owned_jokers"),
         goals_completed: q("SELECT COUNT(*) FROM goals WHERE status='completed'"),
     }
@@ -892,14 +948,14 @@ pub fn badges(conn: &Connection) -> R<Value> {
 // ================================================================ plays
 
 struct PlayInput<'a> {
-    kind: PlayKind,
     ref_id: i64,
     label: &'a str,
     effort: u8,
     area: Option<i64>,
-    streak: u32,
     is_subtask: bool,
     has_goal: bool,
+    in_project: bool,
+    final_step: bool,
 }
 
 fn record_play(conn: &Connection, now: NaiveDateTime, p: PlayInput) -> R<Value> {
@@ -912,15 +968,15 @@ fn record_play(conn: &Connection, now: NaiveDateTime, p: PlayInput) -> R<Value> 
     };
     let nth: i64 = conn.query_row("SELECT COUNT(*) FROM plays WHERE date=?1", [ds(today)], |r| r.get(0))?;
     let ctx = PlayCtx {
-        kind: p.kind,
         effort: p.effort,
         area: area_name,
         minutes: now.hour() * 60 + now.minute(),
         weekday: now.weekday().number_from_monday(),
-        streak: p.streak,
         nth_today: nth as u32 + 1,
         is_subtask: p.is_subtask,
         has_goal: p.has_goal,
+        in_project: p.in_project,
+        final_step: p.final_step,
     };
     let res = scoring::score_play(&ctx, &owned_jokers(conn)?);
     conn.execute(
@@ -928,7 +984,7 @@ fn record_play(conn: &Connection, now: NaiveDateTime, p: PlayInput) -> R<Value> 
         params![
             ts(now),
             ds(today),
-            match p.kind { PlayKind::Task => "task", PlayKind::Habit => "habit" },
+            "task",
             p.ref_id,
             p.label,
             p.area,
@@ -944,11 +1000,11 @@ fn record_play(conn: &Connection, now: NaiveDateTime, p: PlayInput) -> R<Value> 
     add_coins(conn, res.coins)?;
 
     // stats: area points, plus half-points toward Focus for demanding work
-    let pts = scoring::stat_points(p.kind, p.effort);
+    let pts = scoring::stat_points(p.effort);
     if let Some(a) = p.area {
         conn.execute("INSERT INTO stat_events(play_id,date,area_id,amount) VALUES(?1,?2,?3,?4)", params![play_id, ds(today), a, pts])?;
     }
-    if p.kind == PlayKind::Task && p.effort >= 4 {
+    if p.effort >= 4 {
         if let Ok(f) = conn.query_row("SELECT id FROM areas WHERE name='Focus'", [], |r| r.get::<_, i64>(0)) {
             if Some(f) != p.area {
                 conn.execute("INSERT INTO stat_events(play_id,date,area_id,amount) VALUES(?1,?2,?3,?4)", params![play_id, ds(today), f, pts / 2.0])?;
@@ -1003,20 +1059,41 @@ pub fn complete_task(conn: &Connection, id: i64, value: Option<f64>, now: NaiveD
             params![t["goal_id"].as_i64(), ts(now), value.unwrap(), t["title"].as_str(), id],
         )?;
     }
+    let project = t["project_id"].as_i64();
+    let final_step = match project {
+        Some(p) => open_steps(conn, p)? == 0,
+        None => false,
+    };
     let mut out = record_play(
         conn,
         now,
         PlayInput {
-            kind: PlayKind::Task,
             ref_id: id,
             label: t["title"].as_str().unwrap_or(""),
             effort: t["effort"].as_i64().unwrap_or(2) as u8,
             area: t["area_id"].as_i64(),
-            streak: 0,
-            is_subtask: !t["parent_id"].is_null(),
+            is_subtask: !t["parent_id"].is_null() || project.is_some(),
             has_goal: !t["goal_id"].is_null(),
+            in_project: project.is_some(),
+            final_step,
         },
     )?;
+    if let (Some(p), true) = (project, final_step) {
+        let reward = scoring::project_reward(done_steps(conn, p)?);
+        let n = conn.execute(
+            "UPDATE projects SET status='completed', completed_at=?1, reward=?2 WHERE id=?3 AND status='active'",
+            params![ts(now), reward, p],
+        )?;
+        if n > 0 {
+            add_coins(conn, reward)?;
+            out["project_cleared"] = json!({"id": p, "title": t["project"], "reward": reward});
+            out["coins_total"] = json!(coins(conn));
+            let more = check_badges(conn, now)?;
+            if let Some(a) = out["new_badges"].as_array_mut() {
+                a.extend(more);
+            }
+        }
+    }
     if let Some(g) = t["goal_id"].as_i64() {
         let open: i64 = conn.query_row("SELECT COUNT(*) FROM tasks WHERE goal_id=?1 AND status='queued'", [g], |r| r.get(0))?;
         if open == 0 {
@@ -1027,6 +1104,7 @@ pub fn complete_task(conn: &Connection, id: i64, value: Option<f64>, now: NaiveD
             }
         }
     }
+    kv_set(conn, "last_play", &out.to_string())?;
     Ok(out)
 }
 
@@ -1036,18 +1114,20 @@ pub fn reopen_task(conn: &Connection, id: i64, now: NaiveDateTime) -> R<Value> {
         return Err(Err::Conflict("task is not done".into()));
     }
     conn.execute("UPDATE tasks SET status='queued', done_at=NULL WHERE id=?1", [id])?;
-    undo_plays(conn, "task", id, None)?;
+    undo_plays(conn, "task", id)?;
+    if let Some(p) = t["project_id"].as_i64() {
+        // the project is open again; its clear bonus goes back
+        let reward: i64 = conn.query_row("SELECT reward FROM projects WHERE id=?1 AND status='completed'", [p], |r| r.get(0)).unwrap_or(0);
+        add_coins(conn, -reward)?;
+        conn.execute("UPDATE projects SET status='active', completed_at=NULL, reward=0 WHERE id=?1 AND status='completed'", [p])?;
+    }
     conn.execute("DELETE FROM goal_measurements WHERE task_id=?1", [id])?;
     log_event(conn, id, now, "reopened", "")?;
     get_task_row(conn, id)
 }
 
-fn undo_plays(conn: &Connection, kind: &str, ref_id: i64, date: Option<&str>) -> R<()> {
-    let plays = query_json(
-        conn,
-        "SELECT id,coins FROM plays WHERE kind=?1 AND ref_id=?2 AND (?3 IS NULL OR date=?3)",
-        &[&kind, &ref_id, &date],
-    )?;
+fn undo_plays(conn: &Connection, kind: &str, ref_id: i64) -> R<()> {
+    let plays = query_json(conn, "SELECT id,coins FROM plays WHERE kind=?1 AND ref_id=?2", &[&kind, &ref_id])?;
     for p in plays {
         let pid = p["id"].as_i64().unwrap();
         add_coins(conn, -p["coins"].as_i64().unwrap_or(0))?;
@@ -1135,7 +1215,6 @@ pub fn get_goal(conn: &Connection, id: i64, today: NaiveDate) -> R<Value> {
         &format!("{TASK_SQL} WHERE t.goal_id=?1 OR t.anchor_goal_id=?1 ORDER BY (t.scheduled_date IS NULL), t.scheduled_date, t.queue_rank"),
         &[&id]
     )?);
-    g["habits"] = json!(list_habits(conn, today, Some(id))?);
     let (open, total): (i64, i64) = conn.query_row(
         "SELECT SUM(status='queued'), COUNT(*) FROM tasks WHERE (goal_id=?1 OR anchor_goal_id=?1) AND status!='dropped'",
         [id],
@@ -1170,8 +1249,10 @@ pub fn add_measurement(conn: &Connection, goal: i64, b: &Value, now: NaiveDateTi
     get_goal(conn, goal, now.date())
 }
 
-/// One call builds the pattern "test at the start, train in between, re-test at the end".
-/// Both test tasks are *anchored* to the goal's dates, so moving the goal moves them.
+/// One call builds a goal and its milestones. For a number-based goal (a `metric_name`, or
+/// `"tests": true`) that is "test at the start, work in between, re-test at the end": both test
+/// tasks are *anchored* to the goal's dates, so moving the goal moves them. Goals that are not
+/// about a number skip the tests and are driven by their tasks.
 pub fn goal_template(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Value> {
     let title = opt_str(b, "title")?.ok_or(Err::Bad("title required".into()))?;
     let start = opt_date(b, "start_date")?.unwrap_or_else(|| ds(now.date()));
@@ -1180,7 +1261,9 @@ pub fn goal_template(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Valu
         (None, Some(w)) => ds(parse_date(&start)? + Duration::weeks(w)),
         _ => return bad("give end_date or weeks"),
     };
-    let metric = opt_str(b, "metric_name")?.unwrap_or_else(|| "result".into());
+    let metric = opt_str(b, "metric_name")?;
+    let tests = b.get("tests").and_then(|v| v.as_bool()).unwrap_or(metric.is_some());
+    let metric = if tests { Some(metric.unwrap_or_else(|| "result".into())) } else { metric };
     let mut gb = b.clone();
     gb["start_date"] = json!(start);
     gb["end_date"] = json!(end);
@@ -1190,14 +1273,17 @@ pub fn goal_template(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Valu
     let area = b.get("area").cloned().unwrap_or(Value::Null);
     let effort = opt_i64(b, "test_effort")?.unwrap_or(3);
 
-    let base = create_task(conn, &json!({
-        "title": opt_str(b, "baseline_title")?.unwrap_or_else(|| format!("Baseline test: {metric} ({title})")),
-        "effort": effort, "area": area, "goal_id": gid, "measure_prompt": true,
-        "anchor": {"goal_id": gid, "edge": "start", "offset_days": 0}}), now)?;
-    let fin = create_task(conn, &json!({
-        "title": opt_str(b, "final_title")?.unwrap_or_else(|| format!("Final test: {metric} ({title})")),
-        "effort": effort, "area": area, "goal_id": gid, "measure_prompt": true,
-        "anchor": {"goal_id": gid, "edge": "end", "offset_days": 0}}), now)?;
+    let (mut base, mut fin) = (Value::Null, Value::Null);
+    if let (true, Some(metric)) = (tests, &metric) {
+        base = create_task(conn, &json!({
+            "title": opt_str(b, "baseline_title")?.unwrap_or_else(|| format!("Baseline test: {metric} ({title})")),
+            "effort": effort, "area": area, "goal_id": gid, "measure_prompt": true,
+            "anchor": {"goal_id": gid, "edge": "start", "offset_days": 0}}), now)?;
+        fin = create_task(conn, &json!({
+            "title": opt_str(b, "final_title")?.unwrap_or_else(|| format!("Final test: {metric} ({title})")),
+            "effort": effort, "area": area, "goal_id": gid, "measure_prompt": true,
+            "anchor": {"goal_id": gid, "edge": "end", "offset_days": 0}}), now)?;
+    }
     let mut checkpoints = vec![];
     if let Some(cps) = b.get("checkpoints").and_then(|v| v.as_array()) {
         for cp in cps {
@@ -1208,191 +1294,210 @@ pub fn goal_template(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Valu
                            "offset_days": cp.get("offset_days").cloned().unwrap_or(json!(0))}}), now)?);
         }
     }
-    let mut habit = Value::Null;
-    if let Some(h) = b.get("habit") {
-        let mut h = h.clone();
-        h["goal_id"] = json!(gid);
-        if h.get("area").is_none() {
-            h["area"] = area.clone();
-        }
-        habit = create_habit(conn, &h, now)?;
-    }
-    Ok(json!({"goal": get_goal(conn, gid, now.date())?, "baseline_task": base, "final_task": fin, "checkpoints": checkpoints, "habit": habit}))
-}
-
-// ================================================================ habits
-
-fn recur_from_row<'a>(h: &Value, wd: &'a [u32]) -> Recur<'a> {
-    match h["kind"].as_str() {
-        Some("weekdays") => Recur::Weekdays(wd),
-        Some("weekly_n") => Recur::WeeklyN(h["per_week"].as_i64().unwrap_or(3) as u32),
-        _ => Recur::Daily,
-    }
-}
-fn parse_weekdays(s: &str) -> Vec<u32> {
-    s.split(',').filter_map(|x| x.trim().parse().ok()).collect()
-}
-
-const HABIT_SQL: &str = "SELECT h.id,h.title,h.area_id,h.goal_id,h.kind,h.per_week,h.weekdays,h.effort,h.archived,
-   COALESCE(h.starts_on,g.start_date) AS starts_on, COALESCE(h.ends_on,g.end_date) AS ends_on, a.name AS area
-   FROM habits h LEFT JOIN goals g ON g.id=h.goal_id LEFT JOIN areas a ON a.id=h.area_id";
-
-fn habit_dates(conn: &Connection, id: i64) -> R<(HashSet<NaiveDate>, HashSet<NaiveDate>)> {
-    let (mut done, mut skips) = (HashSet::new(), HashSet::new());
-    for r in query_json(conn, "SELECT date,kind FROM habit_logs WHERE habit_id=?1", &[&id])? {
-        if let Ok(d) = parse_date(r["date"].as_str().unwrap_or("")) {
-            if r["kind"] == "done" { done.insert(d); } else { skips.insert(d); }
+    let mut tasks = vec![];
+    if let Some(ts) = b.get("tasks").and_then(|v| v.as_array()) {
+        for t in ts {
+            let mut t = if t.is_string() { json!({"title": t}) } else { t.clone() };
+            t["goal_id"] = json!(gid);
+            if t.get("area").is_none() {
+                t["area"] = area.clone();
+            }
+            tasks.push(create_task(conn, &t, now)?);
         }
     }
-    Ok((done, skips))
+    Ok(json!({"goal": get_goal(conn, gid, now.date())?, "baseline_task": base, "final_task": fin, "checkpoints": checkpoints, "tasks": tasks}))
 }
 
-fn decorate_habit(conn: &Connection, mut h: Value, today: NaiveDate) -> R<Value> {
-    let id = h["id"].as_i64().unwrap();
-    let wd = parse_weekdays(h["weekdays"].as_str().unwrap_or(""));
-    let r = recur_from_row(&h, &wd);
-    let (done, skips) = habit_dates(conn, id)?;
-    let starts = h["starts_on"].as_str().and_then(|s| parse_date(s).ok());
-    let ends = h["ends_on"].as_str().and_then(|s| parse_date(s).ok());
-    let active = starts.map_or(true, |s| today >= s) && ends.map_or(true, |e| today <= e) && h["archived"] == 0;
-    h["streak"] = json!(scoring::streak(r, &done, &skips, starts, today));
-    h["active"] = json!(active);
-    h["done_today"] = json!(done.contains(&today));
-    h["skipped_today"] = json!(skips.contains(&today));
-    h["due_today"] = json!(active && scoring::due_today(r, &done, &skips, today));
-    let ws = scoring::week_start(today);
-    h["done_this_week"] = json!((0..7).filter(|i| done.contains(&(ws + Duration::days(*i)))).count());
-    Ok(h)
+// ================================================================ projects
+
+const PROJECT_SQL: &str = "SELECT p.*, a.name AS area,
+   (SELECT COUNT(*) FROM tasks s WHERE s.project_id=p.id AND s.status='done') AS steps_done,
+   (SELECT COUNT(*) FROM tasks s WHERE s.project_id=p.id AND s.status!='dropped') AS steps_total
+   FROM projects p LEFT JOIN areas a ON a.id=p.area_id";
+
+fn open_steps(conn: &Connection, project: i64) -> R<i64> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM tasks WHERE project_id=?1 AND status='queued'", [project], |r| r.get(0))?)
+}
+fn done_steps(conn: &Connection, project: i64) -> R<i64> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM tasks WHERE project_id=?1 AND status='done'", [project], |r| r.get(0))?)
 }
 
-pub fn list_habits(conn: &Connection, today: NaiveDate, goal: Option<i64>) -> R<Vec<Value>> {
-    let rows = match goal {
-        Some(g) => query_json(conn, &format!("{HABIT_SQL} WHERE h.archived=0 AND h.goal_id=?1 ORDER BY h.id"), &[&g])?,
-        None => query_json(conn, &format!("{HABIT_SQL} WHERE h.archived=0 ORDER BY h.id"), &[])?,
-    };
-    rows.into_iter().map(|h| decorate_habit(conn, h, today)).collect()
+fn get_project_row(conn: &Connection, id: i64) -> R<Value> {
+    query_one_json(conn, &format!("{PROJECT_SQL} WHERE p.id=?1"), &[&id])?.ok_or(Err::NotFound(format!("no project {id}")))
 }
 
-pub fn get_habit(conn: &Connection, id: i64, today: NaiveDate) -> R<Value> {
-    let h = query_one_json(conn, &format!("{HABIT_SQL} WHERE h.id=?1"), &[&id])?.ok_or(Err::NotFound(format!("no habit {id}")))?;
-    decorate_habit(conn, h, today)
+/// A project with its steps in order. `next_step` is the step the queue offers now.
+pub fn get_project(conn: &Connection, id: i64, today: NaiveDate) -> R<Value> {
+    let mut p = get_project_row(conn, id)?;
+    let steps = query_json(conn, &format!("{TASK_SQL} WHERE t.project_id=?1 ORDER BY t.step_rank, t.id"), &[&id])?;
+    let unlocked: HashSet<i64> = query_json(
+        conn,
+        &format!("SELECT t.id FROM tasks t WHERE t.project_id=?1 AND t.status='queued' AND NOT {LOCKED_STEP}"),
+        &[&id],
+    )?
+    .iter()
+    .filter_map(|r| r["id"].as_i64())
+    .collect();
+    let mut n = 0;
+    let steps: Vec<Value> = steps
+        .into_iter()
+        .map(|mut s| {
+            if s["status"] != "dropped" {
+                n += 1;
+                s["step"] = json!(n);
+            }
+            s["unlocked"] = json!(unlocked.contains(&s["id"].as_i64().unwrap_or(0)));
+            s
+        })
+        .collect();
+    p["next_step"] = steps.iter().find(|s| s["status"] == "queued" && s["unlocked"] == true).cloned().unwrap_or(Value::Null);
+    if let Some(d) = p["due_date"].as_str() {
+        p["days_left"] = json!((parse_date(d)? - today).num_days());
+    }
+    p["steps"] = json!(steps);
+    Ok(p)
 }
 
-pub fn create_habit(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Value> {
+pub fn list_projects(conn: &Connection, today: NaiveDate, status: Option<&str>) -> R<Value> {
+    let ids = query_json(
+        conn,
+        "SELECT id FROM projects WHERE (?1 IS NULL OR status=?1)
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'shelved' THEN 1 ELSE 2 END, (due_date IS NULL), due_date, id",
+        &[&status],
+    )?;
+    let mut out = vec![];
+    for r in ids {
+        out.push(get_project(conn, r["id"].as_i64().unwrap(), today)?);
+    }
+    Ok(json!(out))
+}
+
+/// Create a project, optionally with its steps (strings, or task bodies with title/effort/notes...).
+pub fn create_project(conn: &Connection, b: &Value, now: NaiveDateTime) -> R<Value> {
     let title = opt_str(b, "title")?.ok_or(Err::Bad("title required".into()))?;
-    let kind = opt_str(b, "kind")?.unwrap_or_else(|| "daily".into());
-    if !["daily", "weekly_n", "weekdays"].contains(&kind.as_str()) {
-        return bad("kind must be daily, weekly_n or weekdays");
-    }
-    let per_week = opt_i64(b, "per_week")?.unwrap_or(3);
-    if kind == "weekly_n" && !(1..=7).contains(&per_week) {
-        return bad("per_week must be 1-7");
-    }
-    let weekdays: String = match b.get("weekdays") {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_i64()).map(|n| n.to_string()).collect::<Vec<_>>().join(","),
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
-    };
-    if kind == "weekdays" && parse_weekdays(&weekdays).is_empty() {
-        return bad("weekdays required for kind=weekdays, e.g. [1,3,5] (1=Mon..7=Sun)");
-    }
-    let goal = opt_i64(b, "goal_id")?;
-    if let Some(g) = goal {
-        check_goal(conn, g)?;
-    }
+    let in_order = b.get("in_order").and_then(|v| v.as_bool()).unwrap_or(true);
     conn.execute(
-        "INSERT INTO habits(title,area_id,goal_id,kind,per_week,weekdays,starts_on,ends_on,effort,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        "INSERT INTO projects(title,notes,area_id,due_date,in_order,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
         params![
             title,
+            opt_str(b, "notes")?.unwrap_or_default(),
             area_id(conn, b.get("area"))?,
-            goal,
-            kind,
-            per_week,
-            weekdays,
-            opt_date(b, "starts_on")?,
-            opt_date(b, "ends_on")?,
-            opt_i64(b, "effort")?.unwrap_or(1).clamp(1, 5),
+            opt_date(b, "due_date")?,
+            in_order as i64,
             ts(now)
         ],
     )?;
-    get_habit(conn, conn.last_insert_rowid(), now.date())
+    let id = conn.last_insert_rowid();
+    if let Some(steps) = b.get("steps") {
+        add_steps(conn, id, steps, opt_i64(b, "effort")?, now)?;
+    }
+    get_project(conn, id, now.date())
 }
 
-pub fn patch_habit(conn: &Connection, id: i64, b: &Value, now: NaiveDateTime) -> R<Value> {
-    get_habit(conn, id, now.date())?;
+/// Append steps to the end of a project. `steps` is an array of titles or task bodies.
+pub fn add_steps(conn: &Connection, id: i64, steps: &Value, effort: Option<i64>, now: NaiveDateTime) -> R<Value> {
+    get_project_row(conn, id)?;
+    let steps = steps.as_array().ok_or(Err::Bad("steps must be an array".into()))?;
+    let mut out = vec![];
+    for st in steps {
+        let mut t = match st {
+            Value::String(s) if s.trim().is_empty() => continue,
+            Value::String(s) => json!({"title": s.trim()}),
+            Value::Object(_) => st.clone(),
+            _ => return bad("each step must be a title or an object with a title"),
+        };
+        t["project_id"] = json!(id);
+        if t.get("effort").is_none() {
+            if let Some(e) = effort {
+                t["effort"] = json!(e);
+            }
+        }
+        out.push(create_task(conn, &t, now)?);
+    }
+    Ok(json!(out))
+}
+
+pub fn patch_project(conn: &Connection, id: i64, b: &Value, now: NaiveDateTime) -> R<Value> {
+    let cur = get_project_row(conn, id)?;
     if has(b, "title") {
-        conn.execute("UPDATE habits SET title=?1 WHERE id=?2", params![opt_str(b, "title")?, id])?;
+        let t = opt_str(b, "title")?.ok_or(Err::Bad("title cannot be empty".into()))?;
+        conn.execute("UPDATE projects SET title=?1 WHERE id=?2", params![t, id])?;
     }
-    if has(b, "per_week") {
-        conn.execute("UPDATE habits SET per_week=?1 WHERE id=?2", params![opt_i64(b, "per_week")?.unwrap_or(3).clamp(1, 7), id])?;
-    }
-    if has(b, "starts_on") {
-        conn.execute("UPDATE habits SET starts_on=?1 WHERE id=?2", params![opt_date(b, "starts_on")?, id])?;
-    }
-    if has(b, "ends_on") {
-        conn.execute("UPDATE habits SET ends_on=?1 WHERE id=?2", params![opt_date(b, "ends_on")?, id])?;
+    if has(b, "notes") {
+        conn.execute("UPDATE projects SET notes=?1 WHERE id=?2", params![opt_str(b, "notes")?.unwrap_or_default(), id])?;
     }
     if has(b, "area") {
-        conn.execute("UPDATE habits SET area_id=?1 WHERE id=?2", params![area_id(conn, b.get("area"))?, id])?;
+        conn.execute("UPDATE projects SET area_id=?1 WHERE id=?2", params![area_id(conn, b.get("area"))?, id])?;
     }
-    if let Some(a) = b.get("archived").and_then(|v| v.as_bool()) {
-        conn.execute("UPDATE habits SET archived=?1 WHERE id=?2", params![a as i64, id])?;
+    if has(b, "due_date") {
+        conn.execute("UPDATE projects SET due_date=?1 WHERE id=?2", params![opt_date(b, "due_date")?, id])?;
     }
-    get_habit(conn, id, now.date())
+    if let Some(o) = b.get("in_order").and_then(|v| v.as_bool()) {
+        conn.execute("UPDATE projects SET in_order=?1 WHERE id=?2", params![o as i64, id])?;
+    }
+    if let Some(st) = opt_str(b, "status")? {
+        match (cur["status"].as_str().unwrap_or(""), st.as_str()) {
+            (a, b) if a == b => {}
+            ("active", "shelved") | ("shelved", "active") => {
+                conn.execute("UPDATE projects SET status=?1 WHERE id=?2", params![st, id])?;
+            }
+            (_, "completed") => {
+                // closing by hand: open steps are dropped, and there is no clear bonus
+                for s in query_json(conn, "SELECT id FROM tasks WHERE project_id=?1 AND status='queued'", &[&id])? {
+                    drop_task(conn, s["id"].as_i64().unwrap(), true, now)?;
+                }
+                conn.execute("UPDATE projects SET status='completed', completed_at=?1 WHERE id=?2 AND status!='completed'", params![ts(now), id])?;
+                check_badges(conn, now)?;
+            }
+            ("completed", "active") => {
+                if open_steps(conn, id)? == 0 {
+                    return Err(Err::Conflict("the project has no open steps; add a step or reopen one".into()));
+                }
+                conn.execute("UPDATE projects SET status='active', completed_at=NULL WHERE id=?1", [id])?;
+            }
+            _ => return bad("status must be active, shelved or completed"),
+        }
+    }
+    get_project(conn, id, now.date())
 }
 
-pub fn check_habit(conn: &Connection, id: i64, date: Option<NaiveDate>, now: NaiveDateTime) -> R<Value> {
-    let today = now.date();
-    let date = date.unwrap_or(today);
-    if date > today {
-        return bad("cannot check in for a future date");
+/// Set the order of a project's steps; `ids` must list its steps (dropped ones may be left out).
+pub fn reorder_steps(conn: &Connection, id: i64, ids: &[i64], now: NaiveDateTime) -> R<Value> {
+    get_project_row(conn, id)?;
+    for (i, sid) in ids.iter().enumerate() {
+        let n = conn.execute("UPDATE tasks SET step_rank=?1 WHERE id=?2 AND project_id=?3", params![(i + 1) as f64, sid, id])?;
+        if n == 0 {
+            return bad(format!("task {sid} is not a step of project {id}"));
+        }
     }
-    let h = get_habit(conn, id, today)?;
-    if conn.execute("INSERT OR IGNORE INTO habit_logs(habit_id,date,kind) VALUES(?1,?2,'done')", params![id, ds(date)])? == 0 {
-        return Err(Err::Conflict("already logged for that date (undo it first)".into()));
-    }
-    let h2 = get_habit(conn, id, today)?;
-    let streak = h2["streak"].as_i64().unwrap_or(0);
-    if streak > kv_i64(conn, "best_habit_streak", 0) {
-        kv_set(conn, "best_habit_streak", &streak.to_string())?;
-    }
-    if date != today {
-        // back-filled check-ins keep the streak but are not scored
-        return Ok(json!({"habit": h2, "scored": false}));
-    }
-    let mut out = record_play(
+    // anything not listed keeps its relative order after the listed steps
+    let rest = query_json(
         conn,
-        now,
-        PlayInput {
-            kind: PlayKind::Habit,
-            ref_id: id,
-            label: h["title"].as_str().unwrap_or(""),
-            effort: h["effort"].as_i64().unwrap_or(1) as u8,
-            area: h["area_id"].as_i64(),
-            streak: streak as u32,
-            is_subtask: false,
-            has_goal: !h["goal_id"].is_null(),
-        },
+        &format!("SELECT id FROM tasks WHERE project_id=?1 AND id NOT IN ({}) ORDER BY step_rank, id",
+            if ids.is_empty() { "0".to_string() } else { ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",") }),
+        &[&id],
     )?;
-    out["habit"] = get_habit(conn, id, today)?;
-    Ok(out)
-}
-
-pub fn skip_habit(conn: &Connection, id: i64, date: Option<NaiveDate>, today: NaiveDate) -> R<Value> {
-    let date = date.unwrap_or(today);
-    get_habit(conn, id, today)?;
-    if conn.execute("INSERT OR IGNORE INTO habit_logs(habit_id,date,kind) VALUES(?1,?2,'skip')", params![id, ds(date)])? == 0 {
-        return Err(Err::Conflict("already logged for that date".into()));
+    for (i, r) in rest.iter().enumerate() {
+        conn.execute("UPDATE tasks SET step_rank=?1 WHERE id=?2", params![(ids.len() + i + 1) as f64, r["id"].as_i64()])?;
     }
-    get_habit(conn, id, today)
+    get_project(conn, id, now.date())
 }
 
-pub fn uncheck_habit(conn: &Connection, id: i64, date: Option<NaiveDate>, today: NaiveDate) -> R<Value> {
-    let date = date.unwrap_or(today);
-    let d = ds(date);
-    conn.execute("DELETE FROM habit_logs WHERE habit_id=?1 AND date=?2", params![id, d])?;
-    undo_plays(conn, "habit", id, Some(&d))?;
-    get_habit(conn, id, today)
+/// Swap a step with its neighbour (`dir` -1 = earlier, 1 = later), skipping dropped steps.
+pub fn move_step(conn: &Connection, step: i64, dir: i64, now: NaiveDateTime) -> R<Value> {
+    let t = get_task_row(conn, step)?;
+    let p = t["project_id"].as_i64().ok_or(Err::Bad(format!("task {step} is not a project step")))?;
+    let mut ids: Vec<i64> = query_json(conn, "SELECT id FROM tasks WHERE project_id=?1 AND status!='dropped' ORDER BY step_rank, id", &[&p])?
+        .iter()
+        .filter_map(|r| r["id"].as_i64())
+        .collect();
+    if let Some(i) = ids.iter().position(|x| *x == step) {
+        let j = i as i64 + dir.signum();
+        if j >= 0 && (j as usize) < ids.len() {
+            ids.swap(i, j as usize);
+        }
+    }
+    reorder_steps(conn, p, &ids, now)
 }
 
 // ================================================================ stats
@@ -1435,14 +1540,12 @@ pub fn radar(conn: &Connection, today: NaiveDate, days: i64) -> R<Value> {
 pub fn today_view(conn: &Connection, now: NaiveDateTime) -> R<Value> {
     let today = now.date();
     let score = score_today(conn, today)?;
-    let habits: Vec<Value> = list_habits(conn, today, None)?.into_iter().filter(|h| h["active"] == true).collect();
     Ok(json!({
         "date": ds(today),
         "score": score,
         "hand_size": hand_size(conn),
         "hand": hand_tasks(conn, today)?,
-        "habits_due": habits.iter().filter(|h| h["due_today"] == true).collect::<Vec<_>>(),
-        "habits_done": habits.iter().filter(|h| h["done_today"] == true).collect::<Vec<_>>(),
+        "projects": list_projects(conn, today, Some("active"))?,
         "jokers": jokers_state(conn)?["owned"],
         "stats": stats(conn, today)?,
         "queue_preview": queue(conn, today, false)?.as_array().unwrap().iter().filter(|t| t["ready"] == true).take(5).cloned().collect::<Vec<_>>(),
@@ -1517,7 +1620,7 @@ mod tests {
         let now = dt(2026, 12, 8, 10);
         let r = goal_template(&c, &json!({
             "title": "Pull-ups", "weeks": 6, "metric_name": "max pull-ups", "metric_unit": "reps",
-            "area": "Health", "habit": {"title": "Pull-up session", "kind": "weekdays", "weekdays": [1, 3, 5]},
+            "area": "Health",
             "checkpoints": [{"title": "Mid test", "offset_days": 21, "measure": true}]
         }), now).unwrap();
         let g = r["goal"]["id"].as_i64().unwrap();
@@ -1525,7 +1628,6 @@ mod tests {
         assert_eq!(r["baseline_task"]["scheduled_date"], "2026-12-08");
         assert_eq!(r["final_task"]["scheduled_date"], "2027-01-19");
         assert_eq!(r["checkpoints"][0]["scheduled_date"], "2026-12-29");
-        assert_eq!(r["habit"]["ends_on"], "2027-01-19"); // habit window comes from the goal
         // the final test is not in today's queue yet, but is queued for its date
         let q = queue(&c, now.date(), false).unwrap();
         let fin = q.as_array().unwrap().iter().find(|t| t["title"].as_str().unwrap().starts_with("Final")).unwrap();
@@ -1581,21 +1683,80 @@ mod tests {
     }
 
     #[test]
-    fn habits_streak_skip_and_scoring() {
+    fn goal_without_tests_is_driven_by_tasks() {
         let c = conn();
         let now = dt(2026, 12, 8, 10);
-        let h = create_habit(&c, &json!({"title": "Stretch", "area": "Health"}), now).unwrap();
-        let id = h["id"].as_i64().unwrap();
-        for back in [3, 2] {
-            check_habit(&c, id, Some(now.date() - Duration::days(back)), now).unwrap();
+        let r = goal_template(&c, &json!({"title": "Get promoted", "weeks": 2, "area": "Work", "tasks": ["Write up wins", {"title": "Talk to manager", "effort": 3}]}), now).unwrap();
+        let g = r["goal"]["id"].as_i64().unwrap();
+        assert!(r["baseline_task"].is_null() && r["final_task"].is_null());
+        assert!(r["goal"]["metric_name"].is_null());
+        assert_eq!(r["goal"]["progress"]["tasks_total"], 2);
+        assert_eq!(r["tasks"][1]["area"], "Work");
+        // finishing every task before the end date leaves it active...
+        for t in r["tasks"].as_array().unwrap() {
+            complete_task(&c, t["id"].as_i64().unwrap(), None, now).unwrap();
         }
-        skip_habit(&c, id, Some(now.date() - Duration::days(1)), now.date()).unwrap();
-        let r = check_habit(&c, id, None, now).unwrap();
-        assert_eq!(r["habit"]["streak"], 3); // skip protects but doesn't count
-        assert!(r["play"]["score"].as_i64().unwrap() > 0);
-        assert!(check_habit(&c, id, None, now).is_err()); // no double check-in
-        uncheck_habit(&c, id, None, now.date()).unwrap();
-        assert_eq!(day_total(&c, now.date()), 0);
+        assert_eq!(get_goal(&c, g, now.date()).unwrap()["status"], "active");
+        // ...a task played on or after the end date completes it
+        let late = dt(2026, 12, 22, 10);
+        let t = create_task(&c, &json!({"title": "Retro", "goal_id": g}), late).unwrap();
+        complete_task(&c, t["id"].as_i64().unwrap(), None, late).unwrap();
+        assert_eq!(get_goal(&c, g, late.date()).unwrap()["status"], "completed");
+        // and a goal can always be completed by hand
+        let g2 = goal_template(&c, &json!({"title": "Read more", "weeks": 4}), now).unwrap()["goal"]["id"].as_i64().unwrap();
+        assert_eq!(patch_goal(&c, g2, &json!({"status": "completed"}), now).unwrap()["status"], "completed");
+        // a measure alone still opts in to tests
+        let r = goal_template(&c, &json!({"title": "5k", "weeks": 4, "metric_name": "time"}), now).unwrap();
+        assert!(r["final_task"]["measure_prompt"] == 1);
+    }
+
+    #[test]
+    fn project_steps_are_dealt_in_order_and_clearing_pays() {
+        let c = conn();
+        let now = dt(2026, 12, 8, 10);
+        give(&c, "ribbon_cutter");
+        let p = create_project(&c, &json!({"title": "SR-1042", "area": "Work", "effort": 3,
+            "steps": ["Triage", "Agree scope", {"title": "Do the work", "effort": 5}]}), now).unwrap();
+        let pid = p["id"].as_i64().unwrap();
+        let ids: Vec<i64> = p["steps"].as_array().unwrap().iter().map(|s| s["id"].as_i64().unwrap()).collect();
+        assert_eq!(p["steps"][1]["area"], "Work"); // inherited
+        assert_eq!(p["steps"][2]["effort"], 5);
+        assert_eq!(p["next_step"]["title"], "Triage");
+        // only the next step is in the queue
+        let titles = |c: &Connection| -> Vec<String> {
+            queue(c, now.date(), false).unwrap().as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(titles(&c), ["Triage"]);
+        assert_eq!(queue(&c, now.date(), false).unwrap()[0]["path"], json!(["SR-1042"]));
+        // reorder: put "Agree scope" first
+        move_step(&c, ids[1], -1, now).unwrap();
+        assert_eq!(titles(&c), ["Agree scope"]);
+        let r = complete_task(&c, ids[1], None, now).unwrap();
+        assert!(r["project_cleared"].is_null());
+        assert!(r["play"]["steps"].as_array().unwrap().is_empty()); // ribbon cutter waits for the last step
+        assert_eq!(titles(&c), ["Triage"]);
+        // shelving hides the project from the queue
+        patch_project(&c, pid, &json!({"status": "shelved"}), now).unwrap();
+        assert!(titles(&c).is_empty());
+        patch_project(&c, pid, &json!({"status": "active"}), now).unwrap();
+        complete_task(&c, ids[0], None, now).unwrap();
+        let coins_before = coins(&c);
+        let r = complete_task(&c, ids[2], None, now).unwrap();
+        assert_eq!(r["play"]["steps"][0]["joker_id"], "ribbon_cutter");
+        assert_eq!(r["project_cleared"]["reward"], 3);
+        assert_eq!(coins(&c), coins_before + r["play"]["coins"].as_i64().unwrap() + 3 + r["blind"]["reward"].as_i64().unwrap());
+        assert_eq!(get_project(&c, pid, now.date()).unwrap()["status"], "completed");
+        assert!(badges(&c).unwrap().as_array().unwrap().iter().any(|b| b["id"] == "project_1" && b["earned"] == true));
+        // undoing the last step reopens the project and takes the bonus back
+        let before = coins(&c);
+        reopen_task(&c, ids[2], now).unwrap();
+        let p = get_project(&c, pid, now.date()).unwrap();
+        assert_eq!(p["status"], "active");
+        assert_eq!(p["reward"], 0);
+        assert!(coins(&c) <= before - 3);
+        // any-order projects put every step in the queue
+        create_project(&c, &json!({"title": "Loose", "in_order": false, "steps": ["x", "y"]}), now).unwrap();
+        assert_eq!(titles(&c).len(), 3);
     }
 
     #[test]

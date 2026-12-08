@@ -60,12 +60,6 @@ fn tx<T>(st: &Shared, f: impl FnOnce(&rusqlite::Connection) -> svc::R<T>) -> svc
 fn ok(v: Value) -> Res {
     Ok(Json(v))
 }
-fn opt_date(q: &Q, k: &str) -> svc::R<Option<NaiveDate>> {
-    q.get(k).filter(|s| !s.is_empty()).map(|s| svc::parse_date(s)).transpose()
-}
-fn body_date(b: &Value, k: &str) -> svc::R<Option<NaiveDate>> {
-    b.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(svc::parse_date).transpose()
-}
 fn ids(b: &Value, k: &str) -> svc::R<Vec<i64>> {
     b.get(k)
         .and_then(|v| v.as_array())
@@ -152,8 +146,7 @@ async fn queue_reorder(State(st): State<Shared>, Json(b): Json<Value>) -> Res {
 async fn hand_get(State(st): State<Shared>) -> Res {
     let conn = db!(st);
     let t = today();
-    ok(json!({"hand_size": svc::hand_size(&conn), "tasks": svc::hand_tasks(&conn, t)?,
-              "habits_due": svc::list_habits(&conn, t, None)?.into_iter().filter(|h| h["due_today"] == true).collect::<Vec<_>>()}))
+    ok(json!({"hand_size": svc::hand_size(&conn), "tasks": svc::hand_tasks(&conn, t)?}))
 }
 async fn hand_draw(State(st): State<Shared>, body: Option<Json<Value>>) -> Res {
     let b = body.map(|b| b.0).unwrap_or(json!({}));
@@ -183,29 +176,29 @@ async fn goal_measure(State(st): State<Shared>, Path(id): Path<i64>, Json(b): Js
     ok(tx(&st, |c| svc::add_measurement(c, id, &b, now()))?)
 }
 
-async fn habits_list(State(st): State<Shared>) -> Res {
-    ok(json!(svc::list_habits(&db!(st), today(), None)?))
+async fn projects_list(State(st): State<Shared>, Query(q): Query<Q>) -> Res {
+    ok(svc::list_projects(&db!(st), today(), q.get("status").map(|s| s.as_str()).filter(|s| !s.is_empty() && *s != "all"))?)
 }
-async fn habit_create(State(st): State<Shared>, Json(b): Json<Value>) -> Res {
-    ok(tx(&st, |c| svc::create_habit(c, &b, now()))?)
+async fn project_create(State(st): State<Shared>, Json(b): Json<Value>) -> Res {
+    ok(tx(&st, |c| svc::create_project(c, &b, now()))?)
 }
-async fn habit_get(State(st): State<Shared>, Path(id): Path<i64>) -> Res {
-    ok(svc::get_habit(&db!(st), id, today())?)
+async fn project_get(State(st): State<Shared>, Path(id): Path<i64>) -> Res {
+    ok(svc::get_project(&db!(st), id, today())?)
 }
-async fn habit_patch(State(st): State<Shared>, Path(id): Path<i64>, Json(b): Json<Value>) -> Res {
-    ok(tx(&st, |c| svc::patch_habit(c, id, &b, now()))?)
+async fn project_patch(State(st): State<Shared>, Path(id): Path<i64>, Json(b): Json<Value>) -> Res {
+    ok(tx(&st, |c| svc::patch_project(c, id, &b, now()))?)
 }
-async fn habit_check(State(st): State<Shared>, Path(id): Path<i64>, body: Option<Json<Value>>) -> Res {
-    let d = body_date(&body.map(|b| b.0).unwrap_or(json!({})), "date")?;
-    ok(tx(&st, |c| svc::check_habit(c, id, d, now()))?)
+async fn project_steps(State(st): State<Shared>, Path(id): Path<i64>, Json(b): Json<Value>) -> Res {
+    let steps = b.get("steps").cloned().ok_or(Err::Bad("steps required (array of titles or task bodies)".into()))?;
+    let effort = b.get("effort").and_then(|v| v.as_i64());
+    ok(tx(&st, |c| {
+        svc::add_steps(c, id, &steps, effort, now())?;
+        svc::get_project(c, id, today())
+    })?)
 }
-async fn habit_skip(State(st): State<Shared>, Path(id): Path<i64>, body: Option<Json<Value>>) -> Res {
-    let d = body_date(&body.map(|b| b.0).unwrap_or(json!({})), "date")?;
-    ok(tx(&st, |c| svc::skip_habit(c, id, d, today()))?)
-}
-async fn habit_uncheck(State(st): State<Shared>, Path(id): Path<i64>, Query(q): Query<Q>) -> Res {
-    let d = opt_date(&q, "date")?;
-    ok(tx(&st, |c| svc::uncheck_habit(c, id, d, today()))?)
+async fn project_reorder(State(st): State<Shared>, Path(id): Path<i64>, Json(b): Json<Value>) -> Res {
+    let v = ids(&b, "ids")?;
+    ok(tx(&st, |c| svc::reorder_steps(c, id, &v, now()))?)
 }
 
 async fn areas_list(State(st): State<Shared>) -> Res {
@@ -267,7 +260,7 @@ async fn settings(State(st): State<Shared>, Json(b): Json<Value>) -> Res {
 
 /// (method, path, summary): the source for /openapi.json. Keep in step with `router`.
 const ROUTES: &[(&str, &str, &str)] = &[
-    ("get", "/today", "Everything for today in one call: hand, habits due, score, blind, jokers, stats"),
+    ("get", "/today", "Everything for today in one call: hand, active projects, score, blind, jokers, stats"),
     ("get", "/tasks", "List tasks (?status=&goal_id=&parent=<id|none>&tree=1&include_dropped=1)"),
     ("post", "/tasks", "Create a task (title, parent_id, effort 1-5, area, goal_id, scheduled_date, due_date, anchor, measure_prompt, before_id|position=top)"),
     ("get", "/tasks/{id}", "Task with path, subtasks and edit history"),
@@ -281,22 +274,21 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/queue", "Ordered queue of actionable tasks (?include=all adds parent tasks)"),
     ("post", "/queue/move", "Move one task (id, before_id | position=top)"),
     ("post", "/queue/reorder", "Set the order of the given ids to the top of the queue"),
-    ("get", "/hand", "Today's hand and habits due"),
+    ("get", "/hand", "Today's hand"),
     ("post", "/hand/draw", "Draw from the queue (count) or pick tasks (task_ids, force)"),
     ("post", "/hand/{task_id}/return", "Return a card to the queue"),
     ("get", "/goals", "All goals with progress"),
     ("post", "/goals", "Create a goal"),
-    ("post", "/goals/template", "Create goal + baseline test + final test (anchored) + optional habit and checkpoints"),
-    ("get", "/goals/{id}", "Goal with tasks, habits, measurements"),
+    ("post", "/goals/template", "Create a goal with optional baseline/final tests (anchored, only for number-based goals), checkpoints and tasks"),
+    ("get", "/goals/{id}", "Goal with tasks and measurements"),
     ("patch", "/goals/{id}", "Edit goal; changing dates moves anchored tasks"),
     ("post", "/goals/{id}/measurements", "Log a measurement (value, label)"),
-    ("get", "/habits", "Habits with streaks and due-today flags"),
-    ("post", "/habits", "Create a habit (kind daily|weekly_n|weekdays, per_week, weekdays[], goal_id)"),
-    ("get", "/habits/{id}", "One habit"),
-    ("patch", "/habits/{id}", "Edit/archive a habit"),
-    ("post", "/habits/{id}/check", "Check in (optional date) and score it"),
-    ("post", "/habits/{id}/skip", "Skip without breaking the streak"),
-    ("delete", "/habits/{id}/check", "Undo a check-in or skip (?date=)"),
+    ("get", "/projects", "Projects with their ordered steps (?status=active|shelved|completed)"),
+    ("post", "/projects", "Create a project (title, area, due_date, in_order=true, effort, steps[] of titles or task bodies)"),
+    ("get", "/projects/{id}", "One project with steps and next_step"),
+    ("patch", "/projects/{id}", "Edit a project; status active|shelved|completed"),
+    ("post", "/projects/{id}/steps", "Append steps (steps[], effort)"),
+    ("post", "/projects/{id}/steps/reorder", "Set the order of the steps (ids[])"),
     ("get", "/areas", "Areas"),
     ("post", "/areas", "Create area"),
     ("patch", "/areas/{id}", "Edit area"),
@@ -354,10 +346,10 @@ pub fn router(st: Shared) -> Router {
         .route("/goals/template", post(goal_template))
         .route("/goals/:id", get(goal_get).patch(goal_patch))
         .route("/goals/:id/measurements", post(goal_measure))
-        .route("/habits", get(habits_list).post(habit_create))
-        .route("/habits/:id", get(habit_get).patch(habit_patch))
-        .route("/habits/:id/check", post(habit_check).delete(habit_uncheck))
-        .route("/habits/:id/skip", post(habit_skip))
+        .route("/projects", get(projects_list).post(project_create))
+        .route("/projects/:id", get(project_get).patch(project_patch))
+        .route("/projects/:id/steps", post(project_steps))
+        .route("/projects/:id/steps/reorder", post(project_reorder))
         .route("/areas", get(areas_list).post(area_create))
         .route("/areas/:id", patch(area_patch))
         .route("/stats", get(stats_get))
