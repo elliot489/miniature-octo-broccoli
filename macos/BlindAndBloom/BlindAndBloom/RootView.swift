@@ -112,10 +112,19 @@ struct Sidebar: View {
             BlindPanel().padding(.top, 44)
 
             if store.isOpen(.scoring) {
-                ScoreEquation().padding(.top, 46)
+                ScoreEquation().padding(.top, 36)
             }
 
-            Spacer(minLength: 20)
+            // Projects, goals and the next unlock live in the rail so they never collide with
+            // the jokers on the felt. They scroll if the window is short.
+            ScrollView {
+                TableSidePanel()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 32)
+                    .padding(.bottom, 12)
+            }
+            .scrollIndicators(.never)
+            .frame(maxHeight: .infinity)
 
             HStack(alignment: .top) {
                 if store.isOpen(.shop) {

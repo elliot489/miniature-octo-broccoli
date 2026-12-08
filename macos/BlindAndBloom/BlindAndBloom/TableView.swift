@@ -16,13 +16,6 @@ struct TableView: View {
                             .padding(.leading, 56).padding(.top, 36)
                     }
 
-                    // Top right: projects, goals and the next unlock.
-                    TableSidePanel()
-                        .frame(width: 300)
-                        .padding(.top, 36)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.trailing, 56)
-
                     // Hand, centred.
                     let top: CGFloat = store.isOpen(.shop) ? 240 : 130
                     VStack(spacing: 0) {
@@ -38,9 +31,15 @@ struct TableView: View {
                     .frame(width: geo.size.width, height: geo.size.height)
 
                     // Quick add: one line, bottom centre, between the played pile and the deck.
+                    // Centred when there's room; at narrow widths it slides right so it never
+                    // touches the played pile (56 + 230) and stays clear of the deck.
+                    let qaLeft: CGFloat = 56 + 230 + 24
+                    let qaRight: CGFloat = geo.size.width - 56 - 120 - 24
+                    let qaWidth = max(200, min(340, qaRight - qaLeft))
                     QuickAdd(compact: true)
-                        .frame(width: 340)
-                        .position(x: geo.size.width / 2, y: geo.size.height - 52)
+                        .frame(width: qaWidth)
+                        .position(x: min(max(geo.size.width / 2, qaLeft + qaWidth / 2), qaRight - qaWidth / 2),
+                                  y: geo.size.height - 52)
 
                     PlayedToday()
                         .frame(width: 230)
