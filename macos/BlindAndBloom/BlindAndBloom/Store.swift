@@ -302,7 +302,8 @@ final class AppStore {
     }
 
     func drop(_ task: TaskItem) async {
-        await run {
+        await run { [weak self] in
+            guard let self else { return }
             try await self.api.call("POST", "/tasks/\(task.id)/drop")
             await self.refreshCore()
             self.toast = Toast(text: "Dropped \u{201C}\(task.title)\u{201D}", undo: { [weak self] in
