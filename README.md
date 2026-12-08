@@ -1,0 +1,46 @@
+# Balatro Todo
+
+A todo list and habit tracker scored like Balatro. Completing things plays a hand: `chips x mult`, with jokers you buy with coins changing the maths. The server is Rust (axum + SQLite) with a deliberately basic htmx web UI and a JSON API for Claude. Native macOS/iOS clients can be built later against the same API.
+
+## Run it
+
+```bash
+cargo build --release
+export BT_DB=balatro.db                 # SQLite file (default ./balatro.db)
+export BT_BIND=100.x.y.z:8787           # your Tailscale IP (default 127.0.0.1:8787)
+export BT_PASSWORD='something long'     # web UI login; without it only the API works
+./target/release/balatro-todo serve
+```
+
+Bind to your Tailscale address (`tailscale ip -4`) rather than `0.0.0.0`, so only your tailnet can reach it.
+
+## API key for Claude
+
+```bash
+./target/release/balatro-todo key create --name claude --scope write   # shown once; only the hash is stored
+./target/release/balatro-todo key list
+./target/release/balatro-todo key revoke 1
+```
+
+Use `Authorization: Bearer <key>` against `http://<tailscale-ip>:8787/api/v1`. `read` keys can only GET.
+Give Claude `GET /api/v1/guide` (plain-text instructions with recipes) and `GET /api/v1/openapi.json` (route list).
+
+## What it does differently
+
+- **Queue, not "Today".** New tasks join the end of an ordered queue. Today is a *hand* you draw (default 5 cards); undrawn cards simply stay in the queue.
+- **Projects with changing plans.** Tasks nest to any depth; split, move, reorder, or *drop* (no penalty, restorable). Every edit is logged.
+- **Goals with schedulable milestones.** `POST /goals/template` creates a goal, a baseline test on day one and a final test on the last day. Both are *anchored* to the goal's dates, so moving the goal moves them. Completing a test records the measurement.
+- **Habits** with daily, weekday, or N-per-week schedules; skips protect streaks.
+- **Scoring.** Effort sets chips, jokers fire left to right (order matters). Beat the daily blind for coins; five blinds in a row raises the ante. Missing a blind never costs you anything.
+- **Badges** for high scores, hot streaks, antes and so on, in Balatro-style rarities. No levelling titles or classes.
+- **Health and Focus** meters (a level plus a recent-activity bar that decays) and a spider diagram across areas.
+
+## Develop
+
+```bash
+cargo test     # scoring engine + service-layer scenarios (pull-ups goal, blinds, shop, streaks...)
+```
+
+Layout: `src/scoring.rs` (pure engine), `src/svc.rs` (domain logic), `src/api.rs` (JSON), `src/web.rs` (htmx pages), `migrations/`, `seed/jokers.json` (joker catalogue, re-seeded on start), `GUIDE.md` (served to Claude).
+
+Not built yet: MCP wrapper, the SwiftUI client, HTTPS (Tailscale already encrypts traffic; `tailscale serve` can add TLS).
