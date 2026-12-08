@@ -81,6 +81,7 @@ final class AppStore {
         themeChoice = ThemeID(rawValue: d.string(forKey: "theme") ?? "") ?? .felt
         autoDayNight = d.bool(forKey: "autoDayNight")
         showEverything = d.bool(forKey: "showEverything")
+        soundsOn = d.object(forKey: "sounds") as? Bool ?? true
         unlocked = Set((d.stringArray(forKey: "unlocked") ?? []).compactMap(Feature.init(rawValue:)))
     }
 
@@ -241,6 +242,7 @@ final class AppStore {
     func draw() async {
         await run {
             try await self.api.call("POST", "/hand/draw", body: [:])
+            SoundBoard.shared.draw()
             await self.refreshCore()
         }
     }
@@ -262,7 +264,11 @@ final class AppStore {
     }
 
     func toggleSelected(_ id: Int) {
-        if selectedCards.contains(id) { selectedCards.remove(id) } else { selectedCards.insert(id) }
+        if selectedCards.contains(id) { selectedCards.remove(id) } else { selectedCards.insert(id); SoundBoard.shared.select() }
+    }
+
+    var soundsOn: Bool {
+        didSet { UserDefaults.standard.set(soundsOn, forKey: "sounds") }
     }
 
     /// Selected cards that are still open, in hand order.
@@ -338,6 +344,9 @@ final class AppStore {
     }
 
     private func finishPlays(_ results: [CompleteResult], pop: ScorePopData) async {
+        SoundBoard.shared.playHand(jokerTriggers: results.reduce(0) { $0 + $1.play.jokerSteps.count },
+                                   streak: today?.score.blind.streak ?? 0,
+                                   blindBeaten: results.contains { $0.blind.justBeaten == true })
         withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) { scorePop = pop }
         var notes: [String] = []
         if let b = results.first(where: { $0.blind.justBeaten == true })?.blind { notes.append("Blind beaten! +$\(b.reward)") }
