@@ -7,12 +7,11 @@ A todo list scored like Balatro. Completing things plays a hand: `chips x mult`,
 ```bash
 cargo build --release
 export BT_DB=balatro.db                 # SQLite file (default ./balatro.db)
-export BT_BIND=100.x.y.z:8787           # your Tailscale IP (default 127.0.0.1:8787)
-export BT_PASSWORD='something long'     # web UI login; without it only the API works
+export BT_BIND=127.0.0.1:8787           # default; the web UI has no login, so keep it on localhost
 ./target/release/balatro-todo serve
 ```
 
-Bind to your Tailscale address (`tailscale ip -4`) rather than `0.0.0.0`, so only your tailnet can reach it.
+The web UI has no password, so anyone who can reach the address can use it. Keep it on `127.0.0.1`; never bind to `0.0.0.0`. The JSON API still needs a key.
 
 ## API key for Claude
 
@@ -22,7 +21,7 @@ Bind to your Tailscale address (`tailscale ip -4`) rather than `0.0.0.0`, so onl
 ./target/release/balatro-todo key revoke 1
 ```
 
-Use `Authorization: Bearer <key>` against `http://<tailscale-ip>:8787/api/v1`. `read` keys can only GET.
+Use `Authorization: Bearer <key>` against `http://127.0.0.1:8787/api/v1`. `read` keys can only GET.
 Give Claude `GET /api/v1/guide` (plain-text instructions with recipes) and `GET /api/v1/openapi.json` (route list).
 
 ## What it does differently

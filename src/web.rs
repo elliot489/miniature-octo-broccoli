@@ -1,11 +1,10 @@
 //! Deliberately basic server-rendered UI. htmx (hx-boost) makes form posts feel instant.
 
-use crate::{api::now, auth, db::*, svc, Shared};
+use crate::{api::now, db::*, svc, Shared};
 use axum::{
-    extract::{Form, Path, Query, Request, State},
-    http::{header, HeaderMap, StatusCode},
-    middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    extract::{Form, Path, Query, State},
+    http::header,
+    response::{Html, IntoResponse, Redirect},
     routing::{get, post},
     Router,
 };
@@ -738,53 +737,11 @@ async fn do_action(State(st): State<Shared>, Path(action): Path<String>, Form(f)
     Redirect::to(&safe_next(f.get("next")))
 }
 
-// ------------------------------------------------------------------ auth
+// ------------------------------------------------------------------ old login URLs
 
-fn cookie_token(h: &HeaderMap) -> Option<String> {
-    h.get(header::COOKIE)?.to_str().ok()?.split(';').find_map(|c| c.trim().strip_prefix("bt_session=").map(String::from))
-}
-
-async fn web_auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
-    let ok = cookie_token(req.headers()).map_or(false, |t| auth::session_ok(&st.db.lock().unwrap(), &t));
-    if ok {
-        next.run(req).await
-    } else {
-        Redirect::to("/login").into_response()
-    }
-}
-
-fn login_page(msg: &str) -> Html<String> {
-    Html(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Balatro Todo</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><main style="max-width:360px;margin-top:12vh"><h1>Balatro Todo</h1>{}<form class="panel" method="post" action="/login" style="display:flex;gap:8px;flex-direction:column"><input type="password" name="password" placeholder="Password" autofocus><button>Enter</button></form></main></body></html>"#,
-        if msg.is_empty() { String::new() } else { format!(r#"<div class="err">{}</div>"#, esc(msg)) }
-    ))
-}
-
-async fn login_get(State(st): State<Shared>) -> Html<String> {
-    login_page(if st.web_password.is_none() { "Web login is disabled: start the server with BT_PASSWORD set." } else { "" })
-}
-
-async fn login_post(State(st): State<Shared>, Form(f): F) -> Response {
-    let Some(pw) = &st.web_password else {
-        return login_page("Web login is disabled: start the server with BT_PASSWORD set.").into_response();
-    };
-    if !auth::pw_eq(pw, f.get("password").map(|s| s.as_str()).unwrap_or("")) {
-        return (StatusCode::UNAUTHORIZED, login_page("Wrong password")).into_response();
-    }
-    let tok = auth::new_session(&st.db.lock().unwrap()).unwrap();
-    (
-        [(header::SET_COOKIE, format!("bt_session={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"))],
-        Redirect::to("/"),
-    )
-        .into_response()
-}
-
-async fn logout(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    if let Some(t) = cookie_token(&headers) {
-        auth::end_session(&st.db.lock().unwrap(), &t);
-    }
-    ([(header::SET_COOKIE, "bt_session=; Max-Age=0; Path=/")], Redirect::to("/login")).into_response()
+/// The web UI has no login (it is meant to listen on localhost); old bookmarks land on Today.
+async fn to_home() -> Redirect {
+    Redirect::to("/")
 }
 
 async fn css() -> impl IntoResponse {
@@ -803,11 +760,10 @@ pub fn router(st: Shared) -> Router {
         .route("/stats", get(page_stats))
         .route("/shop", get(page_shop))
         .route("/badges", get(page_badges))
-        .route("/ui/:action", post(do_action))
-        .layer(middleware::from_fn_with_state(st.clone(), web_auth));
+        .route("/ui/:action", post(do_action));
     Router::new()
-        .route("/login", get(login_get).post(login_post))
-        .route("/logout", post(logout))
+        .route("/login", get(to_home).post(to_home))
+        .route("/logout", post(to_home))
         .route("/static/app.css", get(css))
         .route("/static/htmx.min.js", get(htmx))
         .merge(protected)
