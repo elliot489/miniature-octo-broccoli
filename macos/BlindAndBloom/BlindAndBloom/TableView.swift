@@ -85,6 +85,12 @@ struct HandFan: View {
                             store.selectedCard = store.selectedCard == task.id ? nil : task.id
                         }
                     }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAddTraits(store.selectedCard == task.id ? .isSelected : [])
+                    .accessibilityAction {
+                        store.selectedCard = store.selectedCard == task.id ? nil : task.id
+                    }
+                    .accessibilityAction(named: "Play card") { Task { await store.play(task) } }
                     .contextMenu {
                         Button("Play card") { Task { await store.play(task) } }
                         Button("Return to queue") { Task { await store.returnCard(task.id) } }
@@ -277,6 +283,8 @@ struct JokerCard: View {
                 .padding(.vertical, 8 * s)
             Text(joker.description).font(.system(size: max(9, 11 * s))).foregroundStyle(theme.muted).lineLimit(3)
                 .minimumScaleFactor(0.8)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
         }
         .foregroundStyle(theme.cardInk)
         .padding(12 * s)
@@ -422,11 +430,16 @@ struct Deck: View {
             }
             .frame(width: 96, height: 132)
             .shadow(color: .black.opacity(0.5), radius: 14, y: 10)
+            // The stacked layers and shadow sit outside the frame; keep the label clear of them.
+            .padding(.bottom, 14)
             Text(n == 0 ? "Queue empty" : (room > 0 ? "Draw · \(n) in queue" : "\(n) in queue"))
                 .font(.system(size: 13)).foregroundStyle(theme.dim)
         }
         .contentShape(Rectangle())
         .onTapGesture { if n > 0 && room > 0 { Task { await store.draw() } } }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { if n > 0 && room > 0 { Task { await store.draw() } } }
         .help(room > 0 ? "Draw up to \(room) card\(room == 1 ? "" : "s") from the top of the queue" : "Your hand is full")
     }
 }

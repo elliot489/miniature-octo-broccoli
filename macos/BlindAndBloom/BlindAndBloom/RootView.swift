@@ -40,6 +40,7 @@ struct RootView: View {
         .animation(.easeInOut(duration: 0.25), value: store.theme.id)
         .environment(\.theme, theme)
         .preferredColorScheme(theme.colorScheme)
+        .tint(theme.accent)
     }
 
     @ViewBuilder private var content: some View {
