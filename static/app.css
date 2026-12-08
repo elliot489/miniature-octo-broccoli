@@ -75,3 +75,18 @@ li.t.dropped>.line b{text-decoration:line-through;color:#a66}
 .tl .ev{display:flex;gap:8px;align-items:center}
 .tl .d{min-width:96px;color:var(--dim);font-size:13px}
 table{border-collapse:collapse;width:100%}td,th{padding:4px 8px;text-align:left;border-bottom:1px solid var(--edge)}
+/* projects */
+.blind.proj{max-width:220px;min-width:120px;height:12px}
+.blind.proj i{background:linear-gradient(90deg,var(--chips),var(--green))}
+.projline{padding:4px 0}
+ol.steps{list-style:none;margin:6px 0;padding:0;display:flex;flex-direction:column;gap:5px}
+li.pstep{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 10px;border-radius:10px;background:#0b1f19;border:2px solid var(--edge)}
+li.pstep .num{min-width:24px;height:24px;border-radius:50%;background:#000a;border:2px solid var(--edge);display:inline-flex;align-items:center;justify-content:center;font-weight:900;font-size:12px}
+li.pstep.next{background:#f1efe4;color:#1a1a1a;border-color:#b9b39c;border-bottom-width:5px;box-shadow:0 4px 0 #0006}
+li.pstep.next .num{background:var(--gold);color:#1a1200;border-color:#0006}
+li.pstep.locked{opacity:.6}
+li.pstep.done b{text-decoration:line-through;color:var(--dim)}
+li.pstep.done .num{background:var(--green);color:#052;border-color:#0006}
+li.pstep.dropped b{text-decoration:line-through;color:#a66}
+.panel.project.completed{opacity:.75}
+.panel.project.shelved{border-style:dashed}

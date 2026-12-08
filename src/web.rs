@@ -65,7 +65,7 @@ fn layout(conn: &Connection, active: &str, body: String) -> Html<String> {
     if let Some(p) = svc::take_last_play(conn) {
         flash.push_str(&render_play(&p));
     }
-    let nav: String = [("/", "Today"), ("/queue", "Queue"), ("/goals", "Goals"), ("/habits", "Habits"), ("/stats", "Stats"), ("/shop", "Shop"), ("/badges", "Badges")]
+    let nav: String = [("/", "Today"), ("/queue", "Queue"), ("/projects", "Projects"), ("/goals", "Goals"), ("/stats", "Stats"), ("/shop", "Shop"), ("/badges", "Badges")]
         .iter()
         .map(|(h, l)| format!(r#"<a href="{h}" class="{}">{l}</a>"#, if *h == active { "on" } else { "" }))
         .collect();
@@ -109,6 +109,9 @@ fn render_play(p: &Value) -> String {
     let _ = write!(h, r#"<div class="dim">+{} coins &middot; day total {}</div>"#, play["coins"], p["day_total"]);
     if p["blind"]["just_beaten"] == true {
         let _ = write!(h, r#"<div class="coin"><b>Blind beaten!</b> +{} coins</div>"#, p["blind"]["reward"]);
+    }
+    if let Some(pc) = p.get("project_cleared").filter(|v| !v.is_null()) {
+        let _ = write!(h, r#"<div class="coin"><b>Project cleared: {}!</b> +{} coins</div>"#, esc(s(&pc["title"])), pc["reward"]);
     }
     for b in p["new_badges"].as_array().into_iter().flatten() {
         let _ = write!(h, r#"<div>&#127942; New badge: <b class="rtxt-{}">{}</b> &ndash; {}</div>"#, s(&b["rarity"]), esc(s(&b["name"])), esc(s(&b["description"])));
@@ -232,13 +235,12 @@ async fn page_today(State(st): State<Shared>) -> Html<String> {
         b.push_str(r#"<div class="dim">Your hand is empty. Nothing is scheduled for today unless you draw it from the queue.</div>"#);
     }
     b.push_str("</div>");
-    // habits
-    let due = v["habits_due"].as_array().cloned().unwrap_or_default();
-    let done_h = v["habits_done"].as_array().cloned().unwrap_or_default();
-    if !due.is_empty() || !done_h.is_empty() {
-        b.push_str("<h2>Habits today</h2><div class=\"grid\">");
-        for hb in due.iter().chain(done_h.iter()) {
-            b.push_str(&habit_card(hb, "/"));
+    // projects in play
+    let projects = v["projects"].as_array().cloned().unwrap_or_default();
+    if !projects.is_empty() {
+        b.push_str(r#"<h2>Projects <a href="/projects" style="font-size:12px">[all]</a></h2><div class="panel">"#);
+        for p in &projects {
+            b.push_str(&project_summary(p, "/"));
         }
         b.push_str("</div>");
     }
@@ -253,30 +255,24 @@ async fn page_today(State(st): State<Shared>) -> Html<String> {
     layout(&conn, "/", b)
 }
 
-fn habit_card(h: &Value, next: &str) -> String {
-    let id = h["id"].to_string();
-    let done = h["done_today"] == true || h["skipped_today"] == true;
-    let unit = if h["kind"] == "weekly_n" { "wk" } else { "d" };
-    let mut x = format!(
-        r#"<div class="card {}"><div class="row"><span class="tag">{}</span><span class="tag">&#128293; {}{unit}</span></div><h4>{}</h4><small>{}</small><div class="row" style="margin-top:auto">"#,
-        if done { "done" } else { "" },
-        esc(s(&h["area"])),
-        h["streak"],
-        esc(s(&h["title"])),
-        match s(&h["kind"]) {
-            "weekly_n" => format!("{} / {} this week", h["done_this_week"], h["per_week"]),
-            "weekdays" => format!("days {}", s(&h["weekdays"])),
-            _ => "daily".into(),
-        }
-    );
-    if done {
-        x.push_str(&btn("habit_undo", &[("id", &id)], "Undo", "sec sm", next));
+fn progress_bar(done: i64, total: i64) -> String {
+    let pct = if total > 0 { 100 * done / total } else { 0 };
+    format!(r#"<div class="blind proj" title="{done} of {total} steps"><i style="width:{pct}%"></i></div><span class="pill">{done} / {total}</span>"#)
+}
+
+/// One line per project: progress plus the step that is up next.
+fn project_summary(p: &Value, next: &str) -> String {
+    let mut h = format!(r#"<div class="line projline"><b><a href="/projects#p{}">{}</a></b>"#, p["id"], esc(s(&p["title"])));
+    h.push_str(&progress_bar(p["steps_done"].as_i64().unwrap_or(0), p["steps_total"].as_i64().unwrap_or(0)));
+    let ns = &p["next_step"];
+    if ns.is_null() {
+        h.push_str(r#"<span class="dim">no open steps</span>"#);
     } else {
-        x.push_str(&btn("habit_check", &[("id", &id)], "Done", "green", next));
-        x.push_str(&btn("habit_skip", &[("id", &id)], "Skip", "sec sm", next));
+        let _ = write!(h, r#"<span class="dim">next:</span> <span class="eff">{}</span> {}"#, ns["effort"], esc(s(&ns["title"])));
+        h.push_str(&btn("draw_one", &[("id", &ns["id"].to_string())], "Draw", "blue sm", next));
     }
-    x.push_str("</div></div>");
-    x
+    h.push_str("</div>");
+    h
 }
 
 fn queue_row(t: &Value, next: &str) -> String {
@@ -374,7 +370,7 @@ async fn page_queue(State(st): State<Shared>, Query(q): Query<HashMap<String, St
     }
     let show_dropped = q.get("dropped").map_or(false, |v| v == "1");
     let tree = svc::task_tree(&conn, show_dropped).unwrap_or(json!([]));
-    let _ = write!(b, r#"<h2>Projects &amp; subtasks <a href="/queue?dropped={}" style="font-size:12px">[{} dropped]</a></h2><div class="panel">{}</div>"#,
+    let _ = write!(b, r#"<h2>Tasks &amp; subtasks <a href="/queue?dropped={}" style="font-size:12px">[{} dropped]</a></h2><div class="panel">{}</div>"#,
         if show_dropped { 0 } else { 1 }, if show_dropped { "hide" } else { "show" }, tree_html(tree.as_array().unwrap(), "/queue", true));
     layout(&conn, "/queue", b)
 }
@@ -383,30 +379,41 @@ async fn page_goals(State(st): State<Shared>) -> Html<String> {
     let conn = st.db.lock().unwrap();
     let today = now().date();
     let mut b = format!(
-        r#"<h2>New goal: test, train, re-test</h2><form class="panel formgrid" method="post" action="/ui/goal_add"><input type="hidden" name="next" value="/goals">
-<label>Goal<input name="title" placeholder="Pull-ups" required></label><label>Start<input type="date" name="start_date" value="{today}"></label>
-<label>Weeks<input type="number" name="weeks" value="6" min="1"></label><label>Measure<input name="metric_name" placeholder="max pull-ups"></label>
+        r#"<h2>New goal</h2><form class="panel formgrid" method="post" action="/ui/goal_add"><input type="hidden" name="next" value="/goals">
+<label>Goal<input name="title" placeholder="Get promoted" required></label><label>Start<input type="date" name="start_date" value="{today}"></label>
+<label>Weeks<input type="number" name="weeks" value="6" min="1"></label><label>Area<select name="area">{}</select></label>
+<label>Kind<select name="tests"><option value="0">Tasks only</option><option value="1">Number-based: test at start and end</option></select></label>
+<label>Measure (number-based)<input name="metric_name" placeholder="max pull-ups"></label>
 <label>Unit<input name="metric_unit" placeholder="reps"></label><label>Target<input type="number" step="any" name="target_value"></label>
-<label>Area<select name="area">{}</select></label><label>Habit<input name="habit_title" placeholder="Pull-up session"></label>
-<label>Habit type<select name="habit_kind"><option value="weekdays">Specific weekdays</option><option value="weekly_n">N per week</option><option value="daily">Daily</option></select></label>
-<label>Weekdays (1=Mon)<input name="weekdays" value="1,3,5"></label><label>Per week<input type="number" name="per_week" value="3" min="1" max="7"></label>
 <button>Create goal</button></form>
-<p class="dim">Creates the goal, a baseline test on day one and a final test on the last day (both ask for your result), and the habit between. Move the goal's dates later and the tests move with them.</p>"#,
+<p class="dim">A goal runs between its dates and gathers the tasks you link to it. A number-based goal also gets a baseline test on day one and a final test on the last day (both ask for your result); move the goal's dates and the tests move with them. A goal completes when its last task is played on or after its end date, or when you mark it complete.</p>"#,
         area_options(&conn, true)
     );
     for g in svc::list_goals(&conn, today).unwrap_or(json!([])).as_array().unwrap() {
         let gid = g["id"].to_string();
+        let active = g["status"] == "active";
         let _ = write!(b, r#"<div class="panel"><div class="line"><h3 style="margin:0">{}</h3><span class="tag">{}</span>"#, esc(s(&g["title"])), esc(s(&g["status"])));
-        if let Some(d) = g["days_left"].as_i64() {
+        if !s(&g["area"]).is_empty() {
+            let _ = write!(b, r#"<span class="tag">{}</span>"#, esc(s(&g["area"])));
+        }
+        if let (Some(d), true) = (g["days_left"].as_i64(), active) {
             let _ = write!(b, r#"<span class="dim">{} days left &middot; {}% of time used</span>"#, d, g["time_elapsed_pct"]);
         }
-        let _ = write!(b, "</div>");
+        let _ = write!(b, r#"<span class="tag">{}/{} tasks</span><span class="spacer"></span>"#, g["progress"]["tasks_done"], g["progress"]["tasks_total"]);
+        if active {
+            b.push_str(&btn("goal_status", &[("id", &gid), ("status", "completed")], "Complete", "green sm", "/goals"));
+            b.push_str(&btn("goal_status", &[("id", &gid), ("status", "abandoned")], "Abandon", "sec sm", "/goals"));
+        } else {
+            b.push_str(&btn("goal_status", &[("id", &gid), ("status", "active")], "Reopen", "sec sm", "/goals"));
+        }
+        b.push_str("</div>");
         let _ = write!(
             b,
             r#"<form class="inline" method="post" action="/ui/goal_dates" style="margin:6px 0"><input type="hidden" name="id" value="{gid}"><input type="hidden" name="next" value="/goals">
-<label style="flex-direction:row;align-items:center;gap:6px">Dates <input type="date" name="start_date" value="{}"> to <input type="date" name="end_date" value="{}"></label><button class="sec sm">Update (tests follow)</button></form>"#,
+<label style="flex-direction:row;align-items:center;gap:6px">Dates <input type="date" name="start_date" value="{}"> to <input type="date" name="end_date" value="{}"></label><button class="sec sm">Update{}</button></form>"#,
             s(&g["start_date"]),
-            s(&g["end_date"])
+            s(&g["end_date"]),
+            if g["metric_name"].is_null() { "" } else { " (tests follow)" }
         );
         if !g["metric_name"].is_null() {
             let ms = g["measurements"].as_array().cloned().unwrap_or_default();
@@ -418,34 +425,114 @@ async fn page_goals(State(st): State<Shared>) -> Html<String> {
         b.push_str(r#"<div class="tl">"#);
         for t in g["tasks"].as_array().into_iter().flatten().filter(|t| t["status"] != "dropped") {
             let _ = write!(b, r#"<div class="ev"><span class="d">{}</span><span class="eff">{}</span> {} {}</div>"#,
-                t["scheduled_date"].as_str().map(fdate).unwrap_or_else(|| "unscheduled".into()), t["effort"],
+                t["scheduled_date"].as_str().map(fdate).unwrap_or_else(|| "any time".into()), t["effort"],
                 if t["status"] == "done" { format!("<s>{}</s>", esc(s(&t["title"]))) } else { esc(s(&t["title"])) },
                 if t["status"] == "queued" && t["measure_prompt"] == 1 { r#"<span class="tag">records result</span>"# } else { "" });
         }
         b.push_str("</div>");
-        for h in g["habits"].as_array().into_iter().flatten() {
-            let _ = write!(b, r#"<div class="dim">Habit: {} &middot; streak {}</div>"#, esc(s(&h["title"])), h["streak"]);
+        if active {
+            let _ = write!(b, r#"<form class="inline" method="post" action="/ui/add_task"><input type="hidden" name="goal_id" value="{gid}"><input type="hidden" name="area" value="{}"><input type="hidden" name="next" value="/goals"><input name="title" placeholder="+ task for this goal" required><select name="effort"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>5</option></select><button class="sec sm">Add to queue</button></form>"#, esc(s(&g["area"])));
         }
         b.push_str("</div>");
     }
     layout(&conn, "/goals", b)
 }
 
-async fn page_habits(State(st): State<Shared>) -> Html<String> {
+fn effort_select(sel: i64) -> String {
+    (1..=5).map(|e| format!("<option{}>{e}</option>", if e == sel { " selected" } else { "" })).collect()
+}
+
+async fn page_projects(State(st): State<Shared>) -> Html<String> {
     let conn = st.db.lock().unwrap();
     let today = now().date();
     let mut b = format!(
-        r#"<h2>New habit</h2><form class="panel formgrid" method="post" action="/ui/habit_add"><input type="hidden" name="next" value="/habits">
-<label>Habit<input name="title" required></label><label>Area<select name="area">{}</select></label>
-<label>Type<select name="kind"><option value="daily">Daily</option><option value="weekdays">Specific weekdays</option><option value="weekly_n">N per week</option></select></label>
-<label>Weekdays (1=Mon)<input name="weekdays" placeholder="1,3,5"></label><label>Per week<input type="number" name="per_week" value="3" min="1" max="7"></label><button>Add</button></form><h2>Your habits</h2><div class="grid">"#,
-        area_options(&conn, true)
+        r#"<h2>New project</h2><form class="panel formgrid" method="post" action="/ui/project_add"><input type="hidden" name="next" value="/projects">
+<label>Project<input name="title" placeholder="SR-1042 printer fleet" required></label><label>Area<select name="area">{}</select></label>
+<label>Effort per step<select name="effort">{}</select></label><label>Due (optional)<input type="date" name="due_date"></label>
+<label>Steps<select name="in_order"><option value="1">In order: one at a time</option><option value="0">Any order</option></select></label>
+<label style="grid-column:1/-1">Steps, one per line<textarea name="steps" rows="4" placeholder="Triage the request&#10;Agree scope with the customer&#10;Do the work&#10;Test and close"></textarea></label>
+<button>Create project</button></form>
+<p class="dim">A project is a deck of steps. Each step is a card that scores like any task. In order, only the next step joins your queue; play it and the one after it is dealt. Clear the last step for a bonus.</p>"#,
+        area_options(&conn, true),
+        effort_select(2)
     );
-    for h in svc::list_habits(&conn, today, None).unwrap_or_default() {
-        b.push_str(&habit_card(&h, "/habits"));
+    let all = svc::list_projects(&conn, today, None).unwrap_or(json!([]));
+    let all = all.as_array().cloned().unwrap_or_default();
+    if all.is_empty() {
+        b.push_str(r#"<div class="dim">No projects yet.</div>"#);
     }
-    b.push_str("</div>");
-    layout(&conn, "/habits", b)
+    for p in &all {
+        b.push_str(&project_panel(p));
+    }
+    layout(&conn, "/projects", b)
+}
+
+fn project_panel(p: &Value) -> String {
+    let pid = p["id"].to_string();
+    let status = s(&p["status"]);
+    let next = "/projects";
+    let mut h = format!(r#"<div class="panel project {status}" id="p{pid}"><div class="line"><h3 style="margin:0">{}</h3>"#, esc(s(&p["title"])));
+    if !s(&p["area"]).is_empty() {
+        let _ = write!(h, r#"<span class="tag">{}</span>"#, esc(s(&p["area"])));
+    }
+    if status != "active" {
+        let _ = write!(h, r#"<span class="tag">{status}</span>"#);
+    }
+    if p["in_order"] == 0 {
+        h.push_str(r#"<span class="tag">any order</span>"#);
+    }
+    if let (Some(d), Some(left)) = (p["due_date"].as_str(), p["days_left"].as_i64()) {
+        let _ = write!(h, r#"<span class="tag" style="color:{}">due {}</span>"#, if left < 0 && status == "active" { "var(--red)" } else { "inherit" }, fdate(d));
+    }
+    h.push_str(r#"<span class="spacer"></span>"#);
+    match status {
+        "active" => {
+            h.push_str(&btn("project_status", &[("id", &pid), ("status", "shelved")], "Shelve", "sec sm", next));
+            h.push_str(&btn("project_status", &[("id", &pid), ("status", "completed")], "Close", "sec sm", next));
+        }
+        "shelved" => h.push_str(&btn("project_status", &[("id", &pid), ("status", "active")], "Resume", "green sm", next)),
+        _ => {}
+    }
+    h.push_str("</div>");
+    let _ = write!(h, r#"<div class="line" style="margin:8px 0">{}</div>"#, progress_bar(p["steps_done"].as_i64().unwrap_or(0), p["steps_total"].as_i64().unwrap_or(0)));
+    if status == "completed" && p["reward"].as_i64().unwrap_or(0) > 0 {
+        let _ = write!(h, r#"<div class="coin"><b>Cleared</b> for +{} coins</div>"#, p["reward"]);
+    }
+    h.push_str(r#"<ol class="steps">"#);
+    for st in p["steps"].as_array().into_iter().flatten() {
+        let sid = st["id"].to_string();
+        let sst = s(&st["status"]);
+        let is_next = st["id"] == p["next_step"]["id"];
+        let locked = sst == "queued" && st["unlocked"] != true;
+        let cls = if is_next { "next" } else if locked { "locked" } else { sst };
+        let _ = write!(h, r#"<li class="pstep {sst} {cls}"><span class="num">{}</span><span class="eff">{}</span><b>{}</b>"#,
+            if sst == "dropped" { "&ndash;".to_string() } else { st["step"].to_string() }, st["effort"], esc(s(&st["title"])));
+        if locked {
+            h.push_str(r#"<span class="dim" title="waits for the step before it">&#128274;</span>"#);
+        }
+        h.push_str(r#"<span class="spacer"></span>"#);
+        match sst {
+            "queued" if status == "active" => {
+                if !locked {
+                    h.push_str(&btn("draw_one", &[("id", &sid)], "Draw", "blue sm", next));
+                    let _ = write!(h, r#"<form class="inline" method="post" action="/ui/complete"><input type="hidden" name="id" value="{sid}"><input type="hidden" name="next" value="{next}"><button class="green sm">Play</button></form>"#);
+                }
+                h.push_str(&btn("step_move", &[("id", &sid), ("dir", "-1")], "&uarr;", "sec sm", next));
+                h.push_str(&btn("step_move", &[("id", &sid), ("dir", "1")], "&darr;", "sec sm", next));
+                h.push_str(&btn("drop", &[("id", &sid)], "Drop", "red sm", next));
+            }
+            "done" => h.push_str(&btn("reopen", &[("id", &sid)], "Undo", "sec sm", next)),
+            "dropped" if status != "completed" => h.push_str(&btn("restore", &[("id", &sid)], "Restore", "sec sm", next)),
+            _ => {}
+        }
+        h.push_str("</li>");
+    }
+    h.push_str("</ol>");
+    if status != "shelved" {
+        let _ = write!(h, r#"<form class="inline" method="post" action="/ui/project_steps"><input type="hidden" name="id" value="{pid}"><input type="hidden" name="next" value="{next}#p{pid}"><input name="steps" placeholder="+ step" required size="28"><select name="effort">{}</select><button class="sec sm">Add step</button></form>"#, effort_select(2));
+    }
+    h.push_str("</div>");
+    h
 }
 
 async fn page_stats(State(st): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Html<String> {
@@ -546,7 +633,7 @@ fn run_action(conn: &Connection, action: &str, f: &HashMap<String, String>) -> s
     match action {
         "add_task" => {
             let mut b = json!({});
-            put(&mut b, f, &["title", "parent_id", "effort", "area", "scheduled_date", "due_date"]);
+            put(&mut b, f, &["title", "parent_id", "goal_id", "effort", "area", "scheduled_date", "due_date"]);
             svc::create_task(conn, &b, n)?;
         }
         "complete" => {
@@ -574,32 +661,33 @@ fn run_action(conn: &Connection, action: &str, f: &HashMap<String, String>) -> s
         "restore" => {
             svc::restore_task(conn, id_of(f, "id")?, n)?;
         }
-        "habit_add" => {
+        "project_add" => {
             let mut b = json!({});
-            put(&mut b, f, &["title", "area", "kind", "per_week", "weekdays"]);
-            svc::create_habit(conn, &b, n)?;
+            put(&mut b, f, &["title", "area", "due_date", "effort"]);
+            b["in_order"] = json!(f.get("in_order").map_or(true, |v| v != "0"));
+            b["steps"] = json!(f.get("steps").map(|x| x.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>()).unwrap_or_default());
+            svc::create_project(conn, &b, n)?;
         }
-        "habit_check" => {
-            svc::check_habit(conn, id_of(f, "id")?, None, n)?;
+        "project_steps" => {
+            let steps: Vec<&str> = f.get("steps").map(|x| x.lines().map(str::trim).filter(|l| !l.is_empty()).collect()).unwrap_or_default();
+            let effort = f.get("effort").and_then(|e| e.parse().ok());
+            svc::add_steps(conn, id_of(f, "id")?, &json!(steps), effort, n)?;
         }
-        "habit_skip" => {
-            svc::skip_habit(conn, id_of(f, "id")?, None, t)?;
+        "project_status" => {
+            svc::patch_project(conn, id_of(f, "id")?, &json!({"status": f.get("status")}), n)?;
         }
-        "habit_undo" => {
-            svc::uncheck_habit(conn, id_of(f, "id")?, None, t)?;
+        "step_move" => {
+            let dir: i64 = f.get("dir").and_then(|d| d.parse().ok()).unwrap_or(0);
+            svc::move_step(conn, id_of(f, "id")?, dir, n)?;
+        }
+        "goal_status" => {
+            svc::patch_goal(conn, id_of(f, "id")?, &json!({"status": f.get("status")}), n)?;
         }
         "goal_add" => {
             let mut b = json!({});
             put(&mut b, f, &["title", "start_date", "metric_name", "metric_unit", "target_value", "area"]);
             b["weeks"] = json!(f.get("weeks").and_then(|w| w.parse::<i64>().ok()).unwrap_or(6));
-            if let Some(ht) = f.get("habit_title").filter(|h| !h.is_empty()) {
-                let mut h = json!({"title": ht});
-                if let Some(k) = f.get("habit_kind") {
-                    h["kind"] = json!(k);
-                }
-                put(&mut h, f, &["per_week", "weekdays"]);
-                b["habit"] = h;
-            }
+            b["tests"] = json!(f.get("tests").map_or(false, |v| v == "1"));
             svc::goal_template(conn, &b, n)?;
         }
         "goal_dates" => {
@@ -711,7 +799,7 @@ pub fn router(st: Shared) -> Router {
         .route("/", get(page_today))
         .route("/queue", get(page_queue))
         .route("/goals", get(page_goals))
-        .route("/habits", get(page_habits))
+        .route("/projects", get(page_projects))
         .route("/stats", get(page_stats))
         .route("/shop", get(page_shop))
         .route("/badges", get(page_badges))

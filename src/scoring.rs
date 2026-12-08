@@ -1,30 +1,23 @@
 //! Pure scoring engine: no database access, fully unit-tested.
 
-use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlayKind {
-    Task,
-    Habit,
-}
 
 #[derive(Debug, Clone)]
 pub struct PlayCtx {
-    pub kind: PlayKind,
     pub effort: u8,
     pub area: String,
     /// minutes since local midnight
     pub minutes: u32,
     /// 1 = Monday .. 7 = Sunday
     pub weekday: u32,
-    pub streak: u32,
     /// 1-based index of this play among the day's plays
     pub nth_today: u32,
+    /// a subtask or a project step
     pub is_subtask: bool,
     pub has_goal: bool,
+    pub in_project: bool,
+    /// this play finishes the last open step of a project
+    pub final_step: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,13 +29,12 @@ pub enum Cond {
     EffortAtMost(u8),
     Before(String),
     After(String),
-    StreakAtLeast(u32),
     NthOfDay(u32),
     NthAtLeast(u32),
     IsSubtask,
     HasGoal,
-    IsHabit,
-    IsTask,
+    InProject,
+    FinalStep,
     Weekend,
     All(Vec<Cond>),
 }
@@ -54,8 +46,6 @@ pub enum Effect {
     Mult(f64),
     XMult(f64),
     Coins(i64),
-    MultPerStreak(f64),
-    ChipsPerStreak(f64),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,44 +93,41 @@ pub fn cond_met(c: &Cond, x: &PlayCtx) -> bool {
         Cond::EffortAtMost(n) => x.effort <= *n,
         Cond::Before(t) => parse_hm(t).map_or(false, |m| x.minutes < m),
         Cond::After(t) => parse_hm(t).map_or(false, |m| x.minutes >= m),
-        Cond::StreakAtLeast(n) => x.streak >= *n,
         Cond::NthOfDay(n) => x.nth_today == *n,
         Cond::NthAtLeast(n) => x.nth_today >= *n,
         Cond::IsSubtask => x.is_subtask,
         Cond::HasGoal => x.has_goal,
-        Cond::IsHabit => x.kind == PlayKind::Habit,
-        Cond::IsTask => x.kind == PlayKind::Task,
+        Cond::InProject => x.in_project,
+        Cond::FinalStep => x.final_step,
         Cond::Weekend => x.weekday >= 6,
         Cond::All(v) => v.iter().all(|c| cond_met(c, x)),
     }
 }
 
-pub fn base_chips(kind: PlayKind, effort: u8, streak: u32) -> f64 {
-    match kind {
-        PlayKind::Task => [10.0, 20.0, 35.0, 55.0, 80.0][(effort.clamp(1, 5) - 1) as usize],
-        PlayKind::Habit => 10.0 + 2.0 * streak.min(15) as f64,
-    }
+pub fn base_chips(effort: u8) -> f64 {
+    [10.0, 20.0, 35.0, 55.0, 80.0][(effort.clamp(1, 5) - 1) as usize]
 }
 
-pub fn base_coins(kind: PlayKind, effort: u8) -> i64 {
-    match kind {
-        PlayKind::Task => 1 + (effort.clamp(1, 5) as i64) / 2,
-        PlayKind::Habit => 1,
-    }
+pub fn base_coins(effort: u8) -> i64 {
+    1 + (effort.clamp(1, 5) as i64) / 2
+}
+
+/// Coins for clearing a project: one per finished step, between 2 and 10.
+pub fn project_reward(steps_done: i64) -> i64 {
+    steps_done.clamp(2, 10)
 }
 
 /// Jokers fire left to right, so order matters (+mult before xMult is multiplied).
 pub fn score_play(ctx: &PlayCtx, jokers: &[Joker]) -> PlayResult {
-    let base = base_chips(ctx.kind, ctx.effort, ctx.streak);
+    let base = base_chips(ctx.effort);
     let mut chips = base;
     let mut mult = 1.0_f64;
-    let mut coins = base_coins(ctx.kind, ctx.effort);
+    let mut coins = base_coins(ctx.effort);
     let mut steps = Vec::new();
     for j in jokers {
         if !cond_met(&j.def.cond, ctx) {
             continue;
         }
-        let s = ctx.streak.min(30) as f64;
         let label = match &j.def.effect {
             Effect::Chips(v) => {
                 chips += v;
@@ -157,14 +144,6 @@ pub fn score_play(ctx: &PlayCtx, jokers: &[Joker]) -> PlayResult {
             Effect::Coins(v) => {
                 coins += v;
                 format!("+{} coin", v)
-            }
-            Effect::MultPerStreak(v) => {
-                mult += v * s;
-                format!("+{} Mult", fmt_num(v * s))
-            }
-            Effect::ChipsPerStreak(v) => {
-                chips += v * s;
-                format!("+{} Chips", fmt_num(v * s))
             }
         };
         steps.push(Step {
@@ -217,11 +196,8 @@ pub fn radar_value(points_in_window: f64, weekly_target: f64, days: i64) -> f64 
     (100.0 * points_in_window / (weekly_target.max(1.0) * days.max(1) as f64 / 7.0)).clamp(0.0, 100.0)
 }
 
-pub fn stat_points(kind: PlayKind, effort: u8) -> f64 {
-    match kind {
-        PlayKind::Task => effort.clamp(1, 5) as f64 * 10.0,
-        PlayKind::Habit => 10.0,
-    }
+pub fn stat_points(effort: u8) -> f64 {
+    effort.clamp(1, 5) as f64 * 10.0
 }
 
 // --------------------------------------------------------------- blinds
@@ -235,102 +211,6 @@ pub fn blind_reward(ante: i64) -> i64 {
     3 + ante.max(1)
 }
 
-// -------------------------------------------------------------- streaks
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recur<'a> {
-    Daily,
-    Weekdays(&'a [u32]),
-    WeeklyN(u32),
-}
-
-pub fn week_start(d: NaiveDate) -> NaiveDate {
-    d - Duration::days(d.weekday().num_days_from_monday() as i64)
-}
-
-/// Does this habit expect a check-in on `d`? (Weekly-N habits are always open until met.)
-pub fn scheduled_on(r: Recur, d: NaiveDate) -> bool {
-    match r {
-        Recur::Daily | Recur::WeeklyN(_) => true,
-        Recur::Weekdays(w) => w.contains(&d.weekday().number_from_monday()),
-    }
-}
-
-/// Streak counted in days (daily/weekdays) or weeks (weekly-N). Skips protect the streak
-/// without adding to it. Today being incomplete never breaks a streak.
-pub fn streak(
-    r: Recur,
-    done: &HashSet<NaiveDate>,
-    skips: &HashSet<NaiveDate>,
-    starts_on: Option<NaiveDate>,
-    today: NaiveDate,
-) -> u32 {
-    let mut n = 0;
-    match r {
-        Recur::Daily | Recur::Weekdays(_) => {
-            let mut d = today;
-            for _ in 0..800 {
-                if starts_on.map_or(false, |s| d < s) {
-                    break;
-                }
-                if scheduled_on(r, d) {
-                    if done.contains(&d) {
-                        n += 1;
-                    } else if skips.contains(&d) || d == today {
-                        // protected / still open
-                    } else {
-                        break;
-                    }
-                }
-                d -= Duration::days(1);
-            }
-        }
-        Recur::WeeklyN(per) => {
-            let cur = week_start(today);
-            for w in 0..200 {
-                let ws = cur - Duration::days(7 * w);
-                if starts_on.map_or(false, |s| ws + Duration::days(6) < s) {
-                    break;
-                }
-                let count = (0..7)
-                    .map(|i| ws + Duration::days(i))
-                    .filter(|d| done.contains(d) || skips.contains(d))
-                    .count() as u32;
-                if count >= per {
-                    n += 1;
-                } else if w != 0 {
-                    break;
-                }
-            }
-        }
-    }
-    n
-}
-
-/// Is a check-in still wanted today?
-pub fn due_today(
-    r: Recur,
-    done: &HashSet<NaiveDate>,
-    skips: &HashSet<NaiveDate>,
-    today: NaiveDate,
-) -> bool {
-    if done.contains(&today) || skips.contains(&today) {
-        return false;
-    }
-    match r {
-        Recur::Daily => true,
-        Recur::Weekdays(_) => scheduled_on(r, today),
-        Recur::WeeklyN(per) => {
-            let ws = week_start(today);
-            let count = (0..7)
-                .map(|i| ws + Duration::days(i))
-                .filter(|d| done.contains(d) || skips.contains(d))
-                .count() as u32;
-            count < per
-        }
-    }
-}
-
 // --------------------------------------------------------------- badges
 
 #[derive(Debug, Clone, Default)]
@@ -341,7 +221,7 @@ pub struct Agg {
     pub blinds_beaten: i64,
     pub ante: i64,
     pub best_blind_streak: i64,
-    pub best_habit_streak: i64,
+    pub projects_completed: i64,
     pub jokers_owned: i64,
     pub goals_completed: i64,
 }
@@ -371,9 +251,8 @@ pub const BADGES: &[BadgeDef] = &[
     BadgeDef { id: "ante_3", name: "Ante Up", rarity: "uncommon", desc: "Reach ante 3", test: |a| a.ante >= 3 },
     BadgeDef { id: "ante_6", name: "High Roller", rarity: "rare", desc: "Reach ante 6", test: |a| a.ante >= 6 },
     BadgeDef { id: "ante_8", name: "Boss Blind", rarity: "legendary", desc: "Reach ante 8", test: |a| a.ante >= 8 },
-    BadgeDef { id: "habit_7", name: "Seven Days", rarity: "common", desc: "A habit streak of 7", test: |a| a.best_habit_streak >= 7 },
-    BadgeDef { id: "habit_30", name: "Locked In", rarity: "uncommon", desc: "A habit streak of 30", test: |a| a.best_habit_streak >= 30 },
-    BadgeDef { id: "habit_100", name: "Unshakeable", rarity: "legendary", desc: "A habit streak of 100", test: |a| a.best_habit_streak >= 100 },
+    BadgeDef { id: "project_1", name: "Ship It", rarity: "common", desc: "Clear a project", test: |a| a.projects_completed >= 1 },
+    BadgeDef { id: "project_10", name: "Workhorse", rarity: "rare", desc: "Clear 10 projects", test: |a| a.projects_completed >= 10 },
     BadgeDef { id: "jokers_5", name: "Joker Collector", rarity: "uncommon", desc: "Fill all 5 joker slots", test: |a| a.jokers_owned >= 5 },
     BadgeDef { id: "goal_1", name: "Goal Reached", rarity: "uncommon", desc: "Complete a goal", test: |a| a.goals_completed >= 1 },
     BadgeDef { id: "plays_100", name: "Century", rarity: "uncommon", desc: "Make 100 plays", test: |a| a.total_plays >= 100 },
@@ -387,22 +266,19 @@ mod tests {
 
     fn ctx() -> PlayCtx {
         PlayCtx {
-            kind: PlayKind::Task,
             effort: 3,
             area: "Health".into(),
             minutes: 8 * 60,
             weekday: 2,
-            streak: 0,
             nth_today: 1,
             is_subtask: false,
             has_goal: false,
+            in_project: false,
+            final_step: false,
         }
     }
     fn j(id: &str, cond: Cond, effect: Effect) -> Joker {
         Joker { id: id.into(), name: id.into(), def: JokerDef { cond, effect } }
-    }
-    fn d(y: i32, m: u32, dd: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, dd).unwrap()
     }
 
     #[test]
@@ -429,29 +305,30 @@ mod tests {
         assert!(!cond_met(&Cond::After("09:00".into()), &c));
         assert!(cond_met(&Cond::Area("health".into()), &c));
         assert!(!cond_met(&Cond::Weekend, &c));
-        assert!(cond_met(&Cond::All(vec![Cond::EffortAtLeast(3), Cond::IsTask]), &c));
-        assert!(!cond_met(&Cond::All(vec![Cond::EffortAtLeast(4), Cond::IsTask]), &c));
+        assert!(cond_met(&Cond::All(vec![Cond::EffortAtLeast(3), Cond::Area("Health".into())]), &c));
+        assert!(!cond_met(&Cond::All(vec![Cond::EffortAtLeast(4), Cond::Area("Health".into())]), &c));
     }
 
     #[test]
     fn unmet_joker_does_not_fire() {
-        let r = score_play(&ctx(), &[j("h", Cond::IsHabit, Effect::Mult(10.0))]);
+        let r = score_play(&ctx(), &[j("h", Cond::InProject, Effect::Mult(10.0))]);
         assert!(r.steps.is_empty());
         assert_eq!(r.mult, 1.0);
     }
 
     #[test]
-    fn per_streak_and_coins() {
+    fn project_steps_and_coins() {
         let mut c = ctx();
-        c.kind = PlayKind::Habit;
-        c.streak = 8;
+        c.in_project = true;
+        c.final_step = true;
         let r = score_play(
             &c,
-            &[j("c", Cond::IsHabit, Effect::MultPerStreak(0.25)), j("t", Cond::Always, Effect::Coins(2))],
+            &[j("f", Cond::InProject, Effect::Mult(3.0)), j("r", Cond::FinalStep, Effect::XMult(2.0)), j("t", Cond::Always, Effect::Coins(2))],
         );
-        assert_eq!(r.mult, 3.0);
-        assert_eq!(r.coins, 3);
-        assert_eq!(r.base_chips, 26.0);
+        assert_eq!(r.mult, 8.0);
+        assert_eq!(r.coins, 4);
+        assert_eq!(project_reward(1), 2);
+        assert_eq!(project_reward(30), 10);
     }
 
     #[test]
@@ -481,43 +358,6 @@ mod tests {
         assert_eq!(blind_target(1), 100);
         assert_eq!(blind_target(2), 150);
         assert_eq!(blind_target(3), 230);
-    }
-
-    #[test]
-    fn daily_streak_skip_and_open_today() {
-        let today = d(2026, 12, 8);
-        let done: HashSet<_> = [d(2026, 12, 7), d(2026, 12, 5), d(2026, 12, 4)].into();
-        let skips: HashSet<_> = [d(2026, 12, 6)].into();
-        // today open, 7th done, 6th skipped, 5th and 4th done -> 3
-        assert_eq!(streak(Recur::Daily, &done, &skips, None, today), 3);
-        // without the skip the streak is broken at the 6th
-        assert_eq!(streak(Recur::Daily, &done, &HashSet::new(), None, today), 1);
-    }
-
-    #[test]
-    fn weekday_streak_ignores_unscheduled_days() {
-        // Mon/Wed/Fri habit; today is Tue 2026-12-08
-        let today = d(2026, 12, 8);
-        let done: HashSet<_> = [d(2026, 12, 7), d(2026, 12, 4), d(2026, 12, 2)].into();
-        assert_eq!(streak(Recur::Weekdays(&[1, 3, 5]), &done, &HashSet::new(), None, today), 3);
-    }
-
-    #[test]
-    fn weekly_streak() {
-        let today = d(2026, 12, 8); // Tue; week starts Mon 7th
-        let done: HashSet<_> = [d(2026, 12, 1), d(2026, 12, 3), d(2026, 12, 5), d(2026, 11, 24), d(2026, 11, 26), d(2026, 11, 28)].into();
-        // current week in progress (0 done) doesn't break; previous two weeks met 3x
-        assert_eq!(streak(Recur::WeeklyN(3), &done, &HashSet::new(), None, today), 2);
-    }
-
-    #[test]
-    fn due_today_logic() {
-        let today = d(2026, 12, 8);
-        let none = HashSet::new();
-        assert!(due_today(Recur::Daily, &none, &none, today));
-        let done: HashSet<_> = [today].into();
-        assert!(!due_today(Recur::Daily, &done, &none, today));
-        assert!(!due_today(Recur::Weekdays(&[1, 3]), &none, &none, today)); // Tue
     }
 
     #[test]
