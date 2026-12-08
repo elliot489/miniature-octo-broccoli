@@ -67,7 +67,7 @@ struct FeltBackground: View {
                                              startPoint: .top, endPoint: .bottom))
                         .frame(width: 360, height: 360)
                         .mask(VStack(spacing: 8) { ForEach(0..<26, id: \.self) { _ in Rectangle().frame(height: 6) } })
-                        .opacity(0.16)
+                        .opacity(0.1)  // low enough that the Projects/Goals bars stay readable over it
                         .position(x: geo.size.width - 120, y: 170)
                 }
             }
