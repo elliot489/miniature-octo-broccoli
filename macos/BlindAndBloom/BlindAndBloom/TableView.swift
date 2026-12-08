@@ -16,13 +16,6 @@ struct TableView: View {
                             .padding(.leading, 56).padding(.top, 36)
                     }
 
-                    // Top right: projects, goals and the next unlock.
-                    TableSidePanel()
-                        .frame(width: 300)
-                        .padding(.top, 36)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.trailing, 56)
-
                     // Hand, centred.
                     let top: CGFloat = store.isOpen(.shop) ? 240 : 130
                     VStack(spacing: 0) {
