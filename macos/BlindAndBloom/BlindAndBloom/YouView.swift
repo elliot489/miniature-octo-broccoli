@@ -86,6 +86,8 @@ struct YouView: View {
                     }
                     .font(.system(size: 14))
 
+                    DemoSection()
+
                     ConnectionForm()
                 }
                 .padding(.horizontal, 56).padding(.vertical, 40)
@@ -297,6 +299,36 @@ struct ConnectView: View {
         Task {
             await store.saveConnection(url: url, key: key)
             busy = false
+        }
+    }
+}
+
+/// A separate table for trying things out: random tasks, limitless money, every feature open.
+struct DemoSection: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.theme) private var theme
+    @State private var confirmReset = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Demo mode").font(theme.heading(24))
+            Text("Switches to a separate demo table with randomly dealt tasks and limitless money, so you can try jokers, wrappers and packs. Your real tasks, coins and scores are not touched.")
+                .font(.system(size: 14)).foregroundStyle(theme.dim)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Play on the demo table", isOn: Binding(get: { store.demoMode }, set: { on in Task { await store.setDemo(on) } }))
+                .toggleStyle(.switch)
+                .font(.system(size: 14))
+            if store.demoMode {
+                HStack(spacing: 10) {
+                    QuietButton("Deal 12 random tasks") { Task { await store.dealDemo(12) } }
+                    QuietButton("Wipe the demo table") { confirmReset = true }
+                }
+            }
+        }
+        .confirmationDialog("Wipe the demo table?", isPresented: $confirmReset) {
+            Button("Wipe it", role: .destructive) { Task { await store.resetDemo() } }
+        } message: {
+            Text("Only the demo table is cleared. Your real table stays as it is.")
         }
     }
 }

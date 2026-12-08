@@ -10,6 +10,8 @@ struct APIError: LocalizedError {
 final class APIClient {
     var baseURL: String
     var key: String
+    /// Talk to the demo table (/api/v1/demo): its own database, limitless money.
+    var demo = false
 
     init(baseURL: String, key: String) {
         self.baseURL = baseURL
@@ -26,7 +28,7 @@ final class APIClient {
         var b = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while b.hasSuffix("/") { b.removeLast() }
         if !b.hasSuffix("/api/v1") { b += "/api/v1" }
-        return b
+        return demo ? b + "/demo" : b
     }
 
     func send<T: Decodable>(_ method: String, _ path: String, body: [String: Any]? = nil, as: T.Type = T.self) async throws -> T {

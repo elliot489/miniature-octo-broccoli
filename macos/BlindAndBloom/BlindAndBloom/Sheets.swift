@@ -87,12 +87,14 @@ struct TaskEditSheet: View {
     @State private var scheduled: Date?
     @State private var goalId: Int = 0
     @State private var notes = ""
+    @State private var sets = 1
 
     var body: some View {
         SheetFrame(title: "Edit task", primary: "Save", canSubmit: !title.trimmingCharacters(in: .whitespaces).isEmpty, submit: save) {
             Form {
                 TextField("Title", text: $title)
                 LabeledContent("Effort") { EffortPips(effort: $effort) }
+                Stepper(sets > 1 ? "Done in \(sets) sets (each set is its own play)" : "One go (no sets)", value: $sets, in: 1...20)
                 AreaPicker(area: $area)
                 OptionalDate(label: "Due date", date: $due)
                 OptionalDate(label: "Not before", date: $scheduled)
@@ -108,7 +110,7 @@ struct TaskEditSheet: View {
         .onAppear {
             title = task.title; effort = task.effort; area = task.area ?? ""
             due = Dates.parse(task.dueDate); scheduled = Dates.parse(task.scheduledDate)
-            goalId = task.goalId ?? 0; notes = task.notes ?? ""
+            goalId = task.goalId ?? 0; notes = task.notes ?? ""; sets = task.sets
         }
     }
 
@@ -124,6 +126,7 @@ struct TaskEditSheet: View {
         let schS = scheduled.map { Dates.string($0) }
         if schS != task.scheduledDate.map({ String($0.prefix(10)) }) { body["scheduled_date"] = schS.map { $0 as Any } ?? NSNull() }
         if goalId != (task.goalId ?? 0) { body["goal_id"] = goalId == 0 ? NSNull() as Any : goalId }
+        if sets != task.sets { body["sets"] = sets }
         if !body.isEmpty { await store.patchTask(task.id, body) }
         return true
     }
@@ -207,6 +210,10 @@ struct GoalSheet: View {
     @State private var tests = true
     @State private var tasks = ""
     @State private var error: String?
+    @State private var habit = false
+    @State private var cadence = "weekly"
+    @State private var times = 2
+    @State private var habitEffort = 1
 
     var taskTitles: [String] {
         tasks.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -216,13 +223,24 @@ struct GoalSheet: View {
         SheetFrame(title: "New goal", primary: "Create",
                    canSubmit: !title.isEmpty && (!numberBased || !metric.isEmpty), error: error, submit: {
             let m = numberBased ? (name: metric, unit: unit, target: Double(target)) : nil
-            error = await store.createGoal(title: title, weeks: weeks, area: area, metric: m, tests: tests, tasks: taskTitles)
+            let h = habit ? (cadence: cadence, target: times, effort: habitEffort) : nil
+            error = await store.createGoal(title: title, weeks: weeks, area: area, metric: m, tests: tests, tasks: taskTitles, habit: h)
             return error == nil
         }) {
             Form {
-                TextField("Title", text: $title, prompt: Text("Get promoted"))
+                TextField("Title", text: $title, prompt: Text(habit ? "Run twice a week" : "Get promoted"))
                 Stepper("\(weeks) weeks", value: $weeks, in: 1...52)
                 AreaPicker(area: $area)
+                Toggle("Track a habit", isOn: $habit.animation())
+                if habit {
+                    Picker("How often", selection: $cadence) {
+                        Text("Every day").tag("daily")
+                        Text("Times a week").tag("weekly")
+                    }
+                    .onChange(of: cadence) { _, c in times = c == "daily" ? 1 : 2 }
+                    Stepper(cadence == "daily" ? "\(times)x a day" : "\(times)x a week", value: $times, in: 1...(cadence == "daily" ? 14 : 7))
+                    LabeledContent("Effort per tick") { EffortPips(effort: $habitEffort) }
+                }
                 Toggle("Track a number", isOn: $numberBased.animation())
                 if numberBased {
                     TextField("Measure", text: $metric, prompt: Text("max pull-ups"))
@@ -233,7 +251,7 @@ struct GoalSheet: View {
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
-            .frame(height: numberBased ? 330 : 190)
+            .frame(height: 190 + (numberBased ? 140 : 0) + (habit ? 120 : 0))
             Text("Tasks, one per line (optional)").font(.system(size: 13)).foregroundStyle(.secondary)
             TextEditor(text: $tasks)
                 .font(.system(size: 14))

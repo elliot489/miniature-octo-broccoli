@@ -339,7 +339,7 @@ struct GoalsList: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
-                    Text("A goal gathers tasks between two dates. Number-based goals also get a baseline and a final test.")
+                    Text("A goal gathers tasks between two dates. It can also track a habit, like running twice a week.")
                         .font(.system(size: 13)).foregroundStyle(theme.dim)
                     Spacer()
                     PrimaryButton("New goal") { creating = true }
@@ -389,6 +389,7 @@ struct GoalCard: View {
                 Menu {
                     Button("Change dates…") { editingDates = true }
                     if goal.isNumberBased { Button("Log a measurement…") { logging = true } }
+                    if let h = goal.habit, h.today > 0 { Button("Undo today's check-in") { Task { await store.undoCheckIn(goal) } } }
                     if goal.status == "active" {
                         Button("Mark complete") { Task { await store.patchGoal(goal.id, ["status": "completed"]) } }
                     }
@@ -396,6 +397,11 @@ struct GoalCard: View {
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
 
+            if let h = goal.habit {
+                HabitRow(goal: goal, habit: h)
+            }
+
+            if !goal.isHabit || total > 0 {
             HStack(spacing: 24) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Tasks \(done)/\(total)").font(.system(size: 12)).foregroundStyle(theme.dim)
@@ -405,6 +411,7 @@ struct GoalCard: View {
                     Text("Time \(Int(goal.timeElapsedPct ?? 0))%").font(.system(size: 12)).foregroundStyle(theme.dim)
                     ProgressBar(value: (goal.timeElapsedPct ?? 0) / 100, color: theme.dim, height: 6)
                 }
+            }
             }
 
             if goal.isNumberBased {
@@ -475,4 +482,58 @@ struct GoalCard: View {
     }
 
     func fmt(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v) }
+}
+
+/// A habit goal's week at a glance, its streak and the check-in button.
+struct HabitRow: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.theme) private var theme
+    var goal: Goal
+    var habit: HabitInfo
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: compact ? 10 : 16) {
+            if !compact {
+                HStack(spacing: 5) {
+                    ForEach(Array(habit.last7.enumerated()), id: \.offset) { i, n in
+                        VStack(spacing: 3) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(n > 0 ? theme.gold : theme.ink.opacity(0.1))
+                                .frame(width: 18, height: 18)
+                                .overlay { if n > 1 { Text("\(n)").font(.system(size: 10, weight: .bold)).foregroundStyle(theme.rail) } }
+                            Text(dayLetter(6 - i)).font(.system(size: 9)).foregroundStyle(theme.dim)
+                        }
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(habit.summary).font(.system(size: compact ? 12 : 14, weight: .semibold))
+                    .foregroundStyle(habit.done ? theme.gold : theme.ink)
+                if habit.streak > 0 {
+                    Text("\(habit.streak) \(habit.cadence == "weekly" ? "week" : "day")\(habit.streak == 1 ? "" : "s") in a row")
+                        .font(.system(size: 11)).foregroundStyle(theme.dim)
+                }
+            }
+            Spacer()
+            if goal.status == "active" {
+                Button { Task { await store.checkIn(goal) } } label: {
+                    Label(habit.canCheckIn ? "Done" : "Ticked", systemImage: habit.canCheckIn ? "checkmark" : "checkmark.circle.fill")
+                        .font(.system(size: compact ? 11 : 13, weight: .semibold))
+                        .foregroundStyle(habit.canCheckIn ? theme.accentInk : theme.dim)
+                        .padding(.horizontal, compact ? 8 : 12).padding(.vertical, compact ? 4 : 6)
+                        .background(Capsule().fill(habit.canCheckIn ? theme.accent : theme.secondary))
+                }
+                .buttonStyle(.plain)
+                .disabled(!habit.canCheckIn)
+                .help(habit.canCheckIn ? "Tick it off for today. It scores like a card." : "Already ticked off today")
+            }
+        }
+    }
+
+    func dayLetter(_ daysAgo: Int) -> String {
+        let d = Calendar.current.date(byAdding: .day, value: -daysAgo, to: Date()) ?? Date()
+        let f = DateFormatter(); f.dateFormat = "EEEEE"
+        return f.string(from: d)
+    }
 }

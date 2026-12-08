@@ -90,6 +90,14 @@ struct Sidebar: View {
                 Text("Blind").font(theme.heading(22))
                 Text("&").font(theme.heading(22)).foregroundStyle(theme.gold)
                 Text("Bloom").font(theme.heading(22))
+                if store.demoMode {
+                    Text("DEMO").font(.system(size: 10, weight: .heavy)).tracking(1.2)
+                        .foregroundStyle(theme.accentInk)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Capsule().fill(theme.accent))
+                        .help("You're on the demo table. Turn it off in You › Demo mode.")
+                        .onTapGesture { store.tab = .you }
+                }
             }
             .padding(.top, 8)
 
@@ -130,7 +138,7 @@ struct Sidebar: View {
                 if store.isOpen(.shop) {
                     VStack(alignment: .leading, spacing: 4) {
                         Label2("Coins")
-                        Text("$\(store.today?.score.coins ?? 0)").font(theme.display(32)).foregroundStyle(theme.gold)
+                        Text(store.demoMode ? "$\u{221E}" : "$\(store.today?.score.coins ?? 0)").font(theme.display(32)).foregroundStyle(theme.gold)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }

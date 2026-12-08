@@ -2,7 +2,29 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+/// What is printed on (or wrapped around) the card being played, plus run-wide modifiers.
+#[derive(Debug, Clone, Default)]
+pub struct CardMods {
+    /// steel, gold, glass, stone, lucky, wild, bonus, heat
+    pub enhancement: Option<String>,
+    /// foil, holo, prism, ghost
+    pub edition: Option<String>,
+    /// 1-based set number for a task done in sets (0 when it has none)
+    pub set_no: u32,
+    /// Almanac level of the card's area
+    pub area_level: u32,
+    /// played after its due date (shatters Glass)
+    pub overdue: bool,
+    /// pre-rolled Lucky outcomes, so scoring stays deterministic
+    pub lucky_mult: bool,
+    pub lucky_coin: bool,
+    /// current blind streak, for Heat
+    pub blind_streak: u32,
+    /// After Hours "Double Shift" is active for this play
+    pub double_shift: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PlayCtx {
     pub effort: u8,
     pub area: String,
@@ -18,6 +40,7 @@ pub struct PlayCtx {
     pub in_project: bool,
     /// this play finishes the last open step of a project
     pub final_step: bool,
+    pub card: CardMods,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +82,8 @@ pub struct Joker {
     pub id: String,
     pub name: String,
     pub def: JokerDef,
+    /// foil, holo, prism or ghost: applies on every play, whether or not the joker triggers
+    pub edition: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,7 +113,7 @@ fn parse_hm(s: &str) -> Option<u32> {
 pub fn cond_met(c: &Cond, x: &PlayCtx) -> bool {
     match c {
         Cond::Always => true,
-        Cond::Area(a) => x.area.eq_ignore_ascii_case(a),
+        Cond::Area(a) => x.area.eq_ignore_ascii_case(a) || x.card.enhancement.as_deref() == Some("wild"),
         Cond::EffortAtLeast(n) => x.effort >= *n,
         Cond::EffortAtMost(n) => x.effort <= *n,
         Cond::Before(t) => parse_hm(t).map_or(false, |m| x.minutes < m),
@@ -117,42 +142,130 @@ pub fn project_reward(steps_done: i64) -> i64 {
     steps_done.clamp(2, 10)
 }
 
-/// Jokers fire left to right, so order matters (+mult before xMult is multiplied).
+pub const ENHANCEMENTS: &[&str] = &["steel", "gold", "glass", "stone", "lucky", "wild", "bonus", "heat"];
+pub const EDITIONS: &[&str] = &["foil", "holo", "prism", "ghost"];
+
+/// Chips/mult from an edition (foil, holo, prism). Returns the trace label, or None for ghost.
+fn apply_edition(e: &str, chips: &mut f64, mult: &mut f64) -> Option<String> {
+    match e {
+        "foil" => {
+            *chips += 50.0;
+            Some("Foil +50 Chips".into())
+        }
+        "holo" => {
+            *mult += 10.0;
+            Some("Holo +10 Mult".into())
+        }
+        "prism" => {
+            *mult *= 1.5;
+            Some("Prism x1.5 Mult".into())
+        }
+        _ => None,
+    }
+}
+
+/// Order: area level, the card's enhancement, the card's edition, then jokers left to right
+/// (each joker's own edition right after it), then Double Shift. A Stone card scores a flat
+/// 50 Chips and no jokers trigger on it.
 pub fn score_play(ctx: &PlayCtx, jokers: &[Joker]) -> PlayResult {
-    let base = base_chips(ctx.effort);
+    let m = &ctx.card;
+    let enh = m.enhancement.as_deref();
+    let stone = enh == Some("stone");
+    let base = if stone { 50.0 } else { base_chips(ctx.effort) };
     let mut chips = base;
     let mut mult = 1.0_f64;
     let mut coins = base_coins(ctx.effort);
     let mut steps = Vec::new();
-    for j in jokers {
-        if !cond_met(&j.def.cond, ctx) {
-            continue;
-        }
-        let label = match &j.def.effect {
-            Effect::Chips(v) => {
-                chips += v;
-                format!("+{} Chips", fmt_num(*v))
+    let mut push = |id: &str, name: &str, label: String, chips: f64, mult: f64| {
+        steps.push(Step { joker_id: id.into(), name: name.into(), label, chips, mult });
+    };
+    if m.area_level > 0 && !stone {
+        let l = m.area_level as f64;
+        chips += 10.0 * l;
+        mult += l;
+        push("area_level", &format!("{} Lv {}", ctx.area, m.area_level), format!("+{} Chips +{} Mult", 10 * m.area_level, m.area_level), chips, mult);
+    }
+    if let Some(e) = enh {
+        let label = match e {
+            "bonus" => {
+                chips += 30.0;
+                Some("+30 Chips".to_string())
             }
-            Effect::Mult(v) => {
-                mult += v;
-                format!("+{} Mult", fmt_num(*v))
+            "steel" if m.set_no > 0 => {
+                mult += m.set_no as f64;
+                Some(format!("+{} Mult (set {})", m.set_no, m.set_no))
             }
-            Effect::XMult(v) => {
-                mult *= v;
-                format!("x{} Mult", fmt_num(*v))
+            "heat" => {
+                let v = 4 + m.blind_streak.min(4);
+                mult += v as f64;
+                Some(format!("+{v} Mult"))
             }
-            Effect::Coins(v) => {
-                coins += v;
-                format!("+{} coin", v)
+            "glass" if m.overdue => Some("Shattered (late)".to_string()),
+            "glass" => {
+                mult *= 2.0;
+                Some("x2 Mult".to_string())
             }
+            "gold" => {
+                coins += 2;
+                Some("+2 coin".to_string())
+            }
+            "lucky" => {
+                let mut parts = vec![];
+                if m.lucky_mult {
+                    mult += 10.0;
+                    parts.push("+10 Mult");
+                }
+                if m.lucky_coin {
+                    coins += 5;
+                    parts.push("+5 coin");
+                }
+                if parts.is_empty() { None } else { Some(parts.join(" ")) }
+            }
+            "stone" => Some("Flat 50 Chips".to_string()),
+            _ => None,
         };
-        steps.push(Step {
-            joker_id: j.id.clone(),
-            name: j.name.clone(),
-            label,
-            chips,
-            mult,
-        });
+        if let Some(l) = label {
+            let mut name = e.to_string();
+            name[..1].make_ascii_uppercase();
+            push(&format!("enh:{e}"), &name, l, chips, mult);
+        }
+    }
+    if let Some(e) = m.edition.as_deref() {
+        if let Some(l) = apply_edition(e, &mut chips, &mut mult) {
+            push(&format!("edi:{e}"), "Card", l, chips, mult);
+        }
+    }
+    if !stone {
+        for j in jokers {
+            if cond_met(&j.def.cond, ctx) {
+                let label = match &j.def.effect {
+                    Effect::Chips(v) => {
+                        chips += v;
+                        format!("+{} Chips", fmt_num(*v))
+                    }
+                    Effect::Mult(v) => {
+                        mult += v;
+                        format!("+{} Mult", fmt_num(*v))
+                    }
+                    Effect::XMult(v) => {
+                        mult *= v;
+                        format!("x{} Mult", fmt_num(*v))
+                    }
+                    Effect::Coins(v) => {
+                        coins += v;
+                        format!("+{} coin", v)
+                    }
+                };
+                push(&j.id, &j.name, label, chips, mult);
+            }
+            if let Some(l) = j.edition.as_deref().and_then(|e| apply_edition(e, &mut chips, &mut mult)) {
+                push(&j.id, &j.name, l, chips, mult);
+            }
+        }
+    }
+    if m.double_shift {
+        mult *= 2.0;
+        push("double_shift", "Double Shift", "x2 Mult".into(), chips, mult);
     }
     PlayResult {
         base_chips: base,
@@ -275,10 +388,59 @@ mod tests {
             has_goal: false,
             in_project: false,
             final_step: false,
+            card: CardMods::default(),
         }
     }
     fn j(id: &str, cond: Cond, effect: Effect) -> Joker {
-        Joker { id: id.into(), name: id.into(), def: JokerDef { cond, effect } }
+        Joker { id: id.into(), name: id.into(), def: JokerDef { cond, effect }, edition: None }
+    }
+    fn with(enh: Option<&str>, edi: Option<&str>) -> PlayCtx {
+        let mut c = ctx();
+        c.card.enhancement = enh.map(String::from);
+        c.card.edition = edi.map(String::from);
+        c
+    }
+
+    #[test]
+    fn enhancements() {
+        let mut c = with(Some("steel"), None);
+        c.card.set_no = 3;
+        assert_eq!(score_play(&c, &[]).mult, 4.0);
+        assert_eq!(score_play(&with(Some("bonus"), None), &[]).chips, 65.0);
+        assert_eq!(score_play(&with(Some("glass"), None), &[]).mult, 2.0);
+        let mut late = with(Some("glass"), None);
+        late.card.overdue = true;
+        assert_eq!(score_play(&late, &[]).mult, 1.0);
+        assert_eq!(score_play(&with(Some("gold"), None), &[]).coins, base_coins(3) + 2);
+        let mut hot = with(Some("heat"), None);
+        hot.card.blind_streak = 9;
+        assert_eq!(score_play(&hot, &[]).mult, 9.0); // 1 + 4 + capped 4
+        let mut lucky = with(Some("lucky"), None);
+        lucky.card.lucky_mult = true;
+        assert_eq!(score_play(&lucky, &[]).mult, 11.0);
+        // stone: flat 50 chips, jokers silent
+        let r = score_play(&with(Some("stone"), None), &[j("p", Cond::Always, Effect::Mult(4.0))]);
+        assert_eq!((r.chips, r.mult), (50.0, 1.0));
+        // wild: every area joker triggers
+        let mut w = with(Some("wild"), None);
+        w.area = "Home".into();
+        assert_eq!(score_play(&w, &[j("s", Cond::Area("Learning".into()), Effect::Chips(20.0))]).chips, 55.0);
+    }
+
+    #[test]
+    fn editions_and_levels() {
+        assert_eq!(score_play(&with(None, Some("foil")), &[]).chips, 85.0);
+        assert_eq!(score_play(&with(None, Some("holo")), &[]).mult, 11.0);
+        assert_eq!(score_play(&with(None, Some("prism")), &[]).mult, 1.5);
+        // a joker's edition applies even when it does not trigger
+        let mut jk = j("h", Cond::InProject, Effect::Mult(10.0));
+        jk.edition = Some("holo".into());
+        assert_eq!(score_play(&ctx(), &[jk]).mult, 11.0);
+        let mut c = ctx();
+        c.card.area_level = 2;
+        c.card.double_shift = true;
+        let r = score_play(&c, &[]);
+        assert_eq!((r.chips, r.mult), (55.0, 6.0));
     }
 
     #[test]

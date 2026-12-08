@@ -58,6 +58,11 @@ final class AppStore {
     var scorePop: ScorePopData?
     var toast: Toast?
     var measuring: TaskItem?
+    /// Picking a task for a pack card (a Tune-Up tool, Echo or Let Go).
+    var packTarget: (index: Int, option: PackOption)?
+
+    // Demo table
+    var demoMode: Bool { didSet { UserDefaults.standard.set(demoMode, forKey: "demoMode") } }
 
     // Theme
     var themeChoice: ThemeID { didSet { UserDefaults.standard.set(themeChoice.rawValue, forKey: "theme") } }
@@ -83,6 +88,8 @@ final class AppStore {
         showEverything = d.bool(forKey: "showEverything")
         soundsOn = d.object(forKey: "sounds") as? Bool ?? true
         unlocked = Set((d.stringArray(forKey: "unlocked") ?? []).compactMap(Feature.init(rawValue:)))
+        demoMode = d.bool(forKey: "demoMode")
+        api.demo = demoMode
     }
 
     var theme: Theme {
@@ -93,7 +100,8 @@ final class AppStore {
         return Theme.named(themeChoice)
     }
 
-    func isOpen(_ f: Feature) -> Bool { showEverything || unlocked.contains(f) }
+    /// The demo table shows every feature straight away.
+    func isOpen(_ f: Feature) -> Bool { showEverything || demoMode || unlocked.contains(f) }
 
     var hasKey: Bool { !apiKey.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -104,7 +112,40 @@ final class AppStore {
         apiKey = key
         Keychain.write(key)
         api = APIClient(baseURL: url, key: key)
+        api.demo = demoMode
         await refreshAll()
+    }
+
+    // MARK: - Demo table
+
+    func setDemo(_ on: Bool) async {
+        demoMode = on
+        api.demo = on
+        selectedCards = []
+        shop = nil
+        lastPlay = nil
+        await refreshAll()
+        if on && (today?.hand.isEmpty ?? true) && queue.isEmpty { await dealDemo(12) }
+        toast = Toast(text: on ? "Demo table: random tasks, limitless money. Your real table is untouched." : "Back to your real table")
+    }
+
+    func dealDemo(_ count: Int) async {
+        await run {
+            try await self.api.call("POST", "/deal", body: ["count": count])
+            SoundBoard.shared.draw()
+            await self.refreshCore()
+        }
+    }
+
+    func resetDemo() async {
+        guard demoMode else { return }
+        await run {
+            try await self.api.call("POST", "/reset")
+            self.shop = nil
+            self.selectedCards = []
+            await self.refreshAll()
+            self.toast = Toast(text: "Demo table wiped")
+        }
     }
 
     func refreshAll() async {
@@ -216,8 +257,9 @@ final class AppStore {
 
     // MARK: - Tasks
 
-    func addTask(title: String, effort: Int, area: String?, dueDate: Date? = nil, goalId: Int? = nil, top: Bool = false) async -> Bool {
+    func addTask(title: String, effort: Int, area: String?, dueDate: Date? = nil, goalId: Int? = nil, top: Bool = false, sets: Int = 1) async -> Bool {
         var body: [String: Any] = ["title": title, "effort": effort]
+        if sets > 1 { body["sets"] = sets }
         if let area, !area.isEmpty { body["area"] = area }
         if let dueDate { body["due_date"] = Dates.string(dueDate) }
         if let goalId { body["goal_id"] = goalId }
@@ -351,6 +393,10 @@ final class AppStore {
         var notes: [String] = []
         if let b = results.first(where: { $0.blind.justBeaten == true })?.blind { notes.append("Blind beaten! +$\(b.reward)") }
         for r in results {
+            if let st = r.set, st.done < st.total { notes.append("Set \(st.done) of \(st.total) logged") }
+            if (r.steelBonus ?? 0) > 0 { notes.append("Every set today: +$1") }
+        }
+        for r in results {
             if let pc = r.projectCleared { notes.append("Cleared \(pc.title ?? "project"): +$\(pc.reward)") }
             for b in r.newBadges ?? [] { notes.append("Badge: \(b.name)") }
         }
@@ -446,8 +492,14 @@ final class AppStore {
 
     // MARK: - Goals
 
-    func createGoal(title: String, weeks: Int, area: String?, metric: (name: String, unit: String, target: Double?)?, tests: Bool, tasks: [String]) async -> String? {
+    func createGoal(title: String, weeks: Int, area: String?, metric: (name: String, unit: String, target: Double?)?, tests: Bool, tasks: [String],
+                    habit: (cadence: String, target: Int, effort: Int)? = nil) async -> String? {
         var body: [String: Any] = ["title": title, "weeks": weeks]
+        if let h = habit {
+            body["cadence"] = h.cadence
+            body["cadence_target"] = h.target
+            body["habit_effort"] = h.effort
+        }
         if let area, !area.isEmpty { body["area"] = area }
         if let m = metric {
             body["metric_name"] = m.name
@@ -476,6 +528,66 @@ final class AppStore {
             if !label.isEmpty { body["label"] = label }
             try await self.api.call("POST", "/goals/\(goalId)/measurements", body: body)
             await self.refreshCore()
+        }
+    }
+
+    func checkIn(_ goal: Goal) async {
+        do {
+            let r: CheckinResult = try await api.send("POST", "/goals/\(goal.id)/checkin")
+            lastPlay = r.play
+            if let i = goals.firstIndex(where: { $0.id == goal.id }) { goals[i] = r.goal }
+            let pop = ScorePopData(chips: r.play.chips, mult: r.play.mult, score: r.play.score, label: r.play.label, coins: r.play.coins)
+            let asComplete = CompleteResult(blind: r.blind, coinsTotal: r.coinsTotal, dayTotal: r.dayTotal, newBadges: r.newBadges, play: r.play)
+            await finishPlays([asComplete], pop: pop)
+        } catch {
+            show(error)
+        }
+    }
+
+    func undoCheckIn(_ goal: Goal) async {
+        await run {
+            try await self.api.call("POST", "/goals/\(goal.id)/checkin/undo")
+            await self.refreshCore()
+            self.toast = Toast(text: "Check-in undone")
+        }
+    }
+
+    // MARK: - Booster packs
+
+    func buyPack(_ slot: Int) async {
+        await run {
+            try await self.api.call("POST", "/shop/packs/buy", body: ["slot": slot])
+            self.shop = try await self.api.get("/shop")
+            SoundBoard.shared.draw()
+        }
+    }
+
+    /// Take a card from the open pack. Cards that need a task ask for one first.
+    func choosePack(_ index: Int, _ option: PackOption, taskId: Int? = nil, sourceId: Int? = nil) async {
+        if (option.needsTask ?? false) && taskId == nil {
+            packTarget = (index, option)
+            return
+        }
+        var body: [String: Any] = ["index": index]
+        if let taskId { body["task_id"] = taskId }
+        if let sourceId { body["source_id"] = sourceId }
+        do {
+            let r: PackChoice = try await api.send("POST", "/shop/pack/choose", body: body)
+            packTarget = nil
+            SoundBoard.shared.select()
+            toast = Toast(text: r.message)
+            shop = try await api.get("/shop")
+            await refreshCore()
+        } catch {
+            show(error)
+        }
+    }
+
+    func skipPack() async {
+        await run {
+            try await self.api.call("POST", "/shop/pack/skip")
+            self.packTarget = nil
+            self.shop = try await self.api.get("/shop")
         }
     }
 

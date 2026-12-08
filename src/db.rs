@@ -16,6 +16,7 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_projects_remove_habits.sql"),
+    include_str!("../migrations/0003_wrappers_packs_habit_goals.sql"),
 ];
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -58,13 +59,13 @@ fn retire_jokers(conn: &Connection) -> rusqlite::Result<()> {
             conn.execute("DELETE FROM jokers WHERE id=?1", [id])?;
         }
         // keep owned slots contiguous (0..n) after removals
-        let left: Vec<String> = conn
-            .prepare("SELECT joker_id FROM owned_jokers ORDER BY slot")?
-            .query_map([], |r| r.get(0))?
+        let left: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT joker_id, edition FROM owned_jokers ORDER BY slot")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         conn.execute("DELETE FROM owned_jokers", [])?;
-        for (i, id) in left.iter().enumerate() {
-            conn.execute("INSERT INTO owned_jokers(slot,joker_id) VALUES(?1,?2)", params![i as i64, id])?;
+        for (i, (id, e)) in left.iter().enumerate() {
+            conn.execute("INSERT INTO owned_jokers(slot,joker_id,edition) VALUES(?1,?2,?3)", params![i as i64, id, e])?;
         }
         if refund > 0 {
             let coins = kv_i64(conn, "coins", 0);
@@ -79,6 +80,13 @@ fn retire_jokers(conn: &Connection) -> rusqlite::Result<()> {
             Err(e)
         }
     }
+}
+
+/// The demo table: a separate database where money is limitless.
+pub fn open_demo(path: &str) -> rusqlite::Result<Connection> {
+    let conn = open(path)?;
+    kv_set(&conn, "demo", "1")?;
+    Ok(conn)
 }
 
 #[cfg(test)]

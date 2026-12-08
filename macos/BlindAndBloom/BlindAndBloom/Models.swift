@@ -28,10 +28,21 @@ struct TaskItem: Codable, Identifiable, Hashable {
     var ready: Bool?
     var overdue: Bool?
     var anchorEdge: String?
+    /// steel, gold, glass, stone, lucky, wild, bonus, heat
+    var enhancement: String?
+    /// foil, holo, prism, ghost
+    var edition: String?
+    var setsTotal: Int?
+    var setsDone: Int?
+    var createdAt: String?
 
     var isDone: Bool { status == "done" }
     var needsMeasurement: Bool { (measurePrompt ?? 0) != 0 }
-    var baseChips: Int { Scoring.baseChips(effort) }
+    var baseChips: Int { enhancement == "stone" ? 50 : Scoring.baseChips(effort) }
+    var sets: Int { max(1, setsTotal ?? 1) }
+    var hasSets: Bool { sets > 1 }
+    /// The set the next play will log (1-based).
+    var nextSet: Int { min(sets, (setsDone ?? 0) + 1) }
 }
 
 struct Project: Codable, Identifiable, Hashable {
@@ -78,7 +89,30 @@ struct Goal: Codable, Identifiable, Hashable {
     var tasks: [TaskItem]?
     var measurements: [Measurement]?
 
+    var cadence: String?
+    var cadenceTarget: Int?
+    var habitEffort: Int?
+    var habit: HabitInfo?
+
     var isNumberBased: Bool { metricName != nil && !(metricName ?? "").isEmpty }
+    var isHabit: Bool { cadence != nil }
+}
+
+/// Progress for a goal that tracks a habit ("run 2x per week", "an apple every day").
+struct HabitInfo: Codable, Hashable {
+    var cadence: String
+    var target: Int
+    var count: Int
+    var done: Bool
+    var streak: Int
+    var today: Int
+    var canCheckIn: Bool
+    var last7: [Int]
+    var period: String
+
+    var summary: String {
+        cadence == "weekly" ? "\(count)/\(target) this week" : (target > 1 ? "\(count)/\(target) today" : (done ? "Done today" : "Not yet today"))
+    }
 }
 
 struct Blind: Codable, Hashable {
@@ -132,6 +166,7 @@ struct Joker: Codable, Hashable {
     var slot: Int?
     var sellValue: Int?
     var sold: Int?
+    var edition: String?
 }
 
 struct Meter: Codable, Hashable, Identifiable {
@@ -203,6 +238,88 @@ struct ShopState: Codable {
     var items: [Joker]
     var rerollCost: Int
     var jokers: [Joker]
+    var slots: Int?
+    var packs: [ShopPack]?
+    var openPack: OpenPack?
+    var demo: Bool?
+}
+
+struct ShopPack: Codable, Hashable, Identifiable {
+    var slot: Int
+    var kind: String
+    var size: String
+    var price: Int
+    var sold: Int
+    var id: Int { slot }
+
+    var name: String { Packs.name(kind) }
+}
+
+struct OpenPack: Codable, Hashable {
+    var kind: String
+    var size: String
+    var picksLeft: Int
+    var options: [PackOption]
+}
+
+/// One card inside an open booster pack. `type` is joker, tool, area, wrapped or spectral.
+struct PackOption: Codable, Hashable {
+    var type: String
+    var name: String?
+    var description: String?
+    // joker
+    var id: String?
+    var rarity: String?
+    var price: Int?
+    var edition: String?
+    // tool and wrapped
+    var enhancement: String?
+    var needsTask: Bool?
+    var taskId: Int?
+    var title: String?
+    // area
+    var area: String?
+    var level: Int?
+    // spectral: ghost, echo, letgo, double
+    var card: String?
+    var taken: Bool?
+
+    var asJoker: Joker? {
+        guard type == "joker", let id else { return nil }
+        return Joker(id: id, name: name ?? id, description: description ?? "", rarity: rarity ?? "common", price: price, edition: edition)
+    }
+}
+
+struct PackChoice: Codable {
+    var message: String
+    var openPack: OpenPack?
+    var coins: Int
+}
+
+enum Packs {
+    static func name(_ kind: String) -> String {
+        switch kind {
+        case "jester": return "Jester Pack"
+        case "tuneup": return "Tune-Up Pack"
+        case "almanac": return "Almanac Pack"
+        case "wrapped": return "Wrapped Pack"
+        default: return "After Hours"
+        }
+    }
+    static func blurb(_ kind: String) -> String {
+        switch kind {
+        case "jester": return "Pick a joker."
+        case "tuneup": return "Pick a tool, then the task card it upgrades."
+        case "almanac": return "Level up an area: +10 Chips and +1 Mult per level on every task there."
+        case "wrapped": return "Your own tasks, each already wearing a buff. Keep one."
+        default: return "Rare and risky cards. Only stocks after 9pm."
+        }
+    }
+}
+
+struct SetInfo: Codable, Hashable {
+    var done: Int
+    var total: Int
 }
 
 struct JokersState: Codable {
@@ -225,6 +342,18 @@ struct CompleteResult: Codable {
     var newBadges: [Badge]?
     var play: Play
     var projectCleared: ProjectCleared?
+    var set: SetInfo?
+    var steelBonus: Int?
+}
+
+/// Reply to a habit check-in: a play plus the goal's new state.
+struct CheckinResult: Codable {
+    var blind: Blind
+    var coinsTotal: Int
+    var dayTotal: Int
+    var newBadges: [Badge]?
+    var play: Play
+    var goal: Goal
 }
 
 enum Scoring {
