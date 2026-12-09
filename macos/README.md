@@ -7,7 +7,7 @@ A native SwiftUI client for the balatro-todo server, built on the Felt Table des
 1. Start the server (`~/.config/balatro-todo/start.sh`, or `./target/release/balatro-todo serve`).
 2. Make a key for the app: `./target/release/balatro-todo key create --name mac --scope write`.
 3. Open `macos/BlindAndBloom/BlindAndBloom.xcodeproj` in Xcode 16 or later and press Run (macOS 14+).
-4. Enter the server address (default `http://127.0.0.1:8787`) and the key. The key is kept in the login keychain.
+4. Enter the server address (default `http://127.0.0.1:8787`) and the key. The key is kept in `~/Library/Application Support/com.elliot489.BlindAndBloom/api-key` (readable by your user only). It is not in the keychain: the app signs ad hoc, so each rebuild has a new signature and the keychain would ask for your password after every reinstall. A key saved by an older build is moved out of the keychain on first launch.
 
 The project signs ad hoc (`CODE_SIGN_IDENTITY = -`) so it runs without a developer account. To keep a copy in Applications, use Product > Archive, or copy the built app from Products.
 

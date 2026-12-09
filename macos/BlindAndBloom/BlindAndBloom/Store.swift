@@ -79,7 +79,7 @@ final class AppStore {
     init() {
         let d = UserDefaults.standard
         let url = d.string(forKey: "baseURL") ?? "http://127.0.0.1:8787"
-        let key = Keychain.read() ?? ""
+        let key = KeyStore.read() ?? ""
         baseURL = url
         apiKey = key
         api = APIClient(baseURL: url, key: key)
@@ -110,7 +110,7 @@ final class AppStore {
     func saveConnection(url: String, key: String) async {
         baseURL = url
         apiKey = key
-        Keychain.write(key)
+        KeyStore.write(key)
         api = APIClient(baseURL: url, key: key)
         api.demo = demoMode
         await refreshAll()
