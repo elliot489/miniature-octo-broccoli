@@ -115,15 +115,11 @@ struct HandFan: View {
                     // the same point, so its edges match what the pointer sees across the fan
                     .contentShape(CardHitShape(lift: isSel ? 34 : 0, radians: angle * .pi / 180))
                     .offset(x: isDragged ? dragX : 0, y: isDragged ? -20 : CGFloat(off * off * drop))
-                    // cards stack left to right, so every card's left strip stays clickable;
-                    // the hovered card is drawn again on top by the overlay below, which
-                    // takes no clicks, so it never blocks the card to its right
-                    .zIndex(isDragged ? 9000 : Double(i))
-                    .onHover { h in
-                        withAnimation(.easeOut(duration: 0.12)) {
-                            if h { hovered = task.id } else if hovered == task.id { hovered = nil }
-                        }
-                    }
+                    // cards stack left to right; the hovered one comes to the front. Hover is
+                    // worked out from the left-to-right stack (below), so the card to the
+                    // right of a raised one still takes over as soon as the pointer reaches
+                    // its strip, and what you see in front is what a click picks
+                    .zIndex(isDragged ? 9000 : (hovered == task.id ? 5000 : Double(i)))
                     .gesture(
                         DragGesture(minimumDistance: 6)
                             .onChanged { v in
@@ -158,18 +154,29 @@ struct HandFan: View {
                     }
             }
         }
-        .overlay {
-            // The hovered card, drawn in front so it can be read. Hit testing ignores it, so
-            // the pointer still reaches the strip of the card on its right.
-            if let h = hovered, dragging == nil, let i = cards.firstIndex(where: { $0.id == h }) {
-                let off = Double(i) - Double(n - 1) / 2
-                let hStackW = CGFloat(n) * cardW + CGFloat(max(0, n - 1)) * spacing
-                PlayingCard(task: cards[i], width: cardW, selected: store.selectedCards.contains(h), liftOnHover: false)
-                    .rotationEffect(.degrees(off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
-                    .offset(x: CGFloat(i) * step + cardW / 2 - hStackW / 2, y: CGFloat(off * off * drop))
-                    .allowsHitTesting(false)
+        // Hover is worked out here from each card's drawn outline. A per-card onHover uses
+        // the card's untilted layout box, which at the steeply tilted ends of the fan sits
+        // well left of the card you see. The padding covers the tilted ends.
+        .padding(.horizontal, 120).padding(.vertical, 60)
+        .contentShape(Rectangle())
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            var hit: Int?
+            if case .active(let local) = phase, dragging == nil {
+                // local is measured from the padded box; the cards start 120 in and 60 down
+                let p = CGPoint(x: local.x - 120, y: local.y - 60)
+                let h = cardW * 1.38
+                for i in stride(from: n - 1, through: 0, by: -1) {
+                    let off = Double(i) - Double(n - 1) / 2
+                    let rect = CGRect(x: CGFloat(i) * step, y: 0, width: cardW, height: h)
+                    let lift: CGFloat = store.selectedCards.contains(cards[i].id) ? 34 : 0
+                    let path = CardHitShape(lift: lift, radians: off * tilt * .pi / 180).path(in: rect)
+                        .offsetBy(dx: 0, dy: CGFloat(off * off * drop))
+                    if path.contains(p) { hit = cards[i].id; break }
+                }
             }
+            if hit != hovered { withAnimation(.easeOut(duration: 0.12)) { hovered = hit } }
         }
+        .padding(.horizontal, -120).padding(.vertical, -60)
         .frame(height: cardW * 1.38 + 60 + CGFloat(half * half * drop) * 0.5)
     }
 }
