@@ -25,17 +25,23 @@ final class SoundBoard {
         live.append((p, now.addingTimeInterval(delay + p.duration + 0.5)))
     }
 
+    /// When the first joker note lands, and the gap between notes. The score pop reveals each
+    /// trace step on the same beat.
+    static let firstStep = 0.32
+    static let stepGap = 0.2
+
     func select() { play("sfx-select", volume: 0.5) }
     func draw() { play("sfx-draw", volume: 0.6) }
 
     /// One play (or several cards played together): the hit, each joker trigger a step higher,
     /// a riser when a blind streak of 3+ days is running, then the score.
-    func playHand(jokerTriggers: Int, streak: Int, blindBeaten: Bool) {
+    /// xMult triggers reuse the same rising notes, a touch louder.
+    func playHand(jokerTriggers: Int, xMult: Set<Int> = [], streak: Int, blindBeaten: Bool) {
         play("sfx-play", volume: 0.7)
-        var t = 0.32
+        var t = Self.firstStep
         for i in 0..<min(jokerTriggers, 12) {
-            play("sfx-joker-\(i)", after: t, volume: 0.7)
-            t += 0.15
+            play("sfx-joker-\(i)", after: t, volume: xMult.contains(i) ? 0.95 : 0.7)
+            t += Self.stepGap
         }
         if streak >= 3 {
             let level = streak >= 14 ? 5 : streak >= 10 ? 4 : streak >= 7 ? 3 : streak >= 5 ? 2 : 1

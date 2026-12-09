@@ -13,6 +13,9 @@ struct ScorePopData: Equatable {
     var score: Int
     var label: String
     var coins: Int
+    /// The play's trace (area level, wrappers, jokers), revealed one by one in time with the joker notes.
+    var steps: [TraceStep] = []
+    var baseChips: Double?
 }
 
 struct Toast: Identifiable {
@@ -402,7 +405,8 @@ final class AppStore {
             let r = try await complete(task, value: value)
             selectedCards.remove(task.id)
             let pop = ScorePopData(chips: r.play.chips, mult: r.play.mult, score: r.play.score,
-                                   label: r.play.label, coins: r.play.coins)
+                                   label: r.play.label, coins: r.play.coins,
+                                   steps: r.play.jokerSteps, baseChips: r.play.baseChips)
             await finishPlays([r], pop: pop)
             // A measured card picked with others: ask for the next one.
             if let m = selectedOpen.first(where: { $0.needsMeasurement && $0.id != task.id }) { measuring = m }
@@ -421,6 +425,7 @@ final class AppStore {
 
     private func finishPlays(_ results: [CompleteResult], pop: ScorePopData) async {
         SoundBoard.shared.playHand(jokerTriggers: results.reduce(0) { $0 + $1.play.jokerSteps.count },
+                                   xMult: Set(pop.steps.indices.filter { pop.steps[$0].isXMult }),
                                    streak: today?.score.blind.streak ?? 0,
                                    blindBeaten: results.contains { $0.blind.justBeaten == true })
         withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) { scorePop = pop }
@@ -439,7 +444,8 @@ final class AppStore {
         history = (try? await api.get("/score/history?days=60")) ?? history
         if results.contains(where: { !($0.newBadges ?? []).isEmpty }) { badges = (try? await api.get("/badges")) ?? badges }
         evaluateUnlocks()
-        try? await Task.sleep(for: .seconds(1.8))
+        // keep the pop up until its last trigger has landed
+        try? await Task.sleep(for: .seconds(1.8 + SoundBoard.stepGap * Double(min(pop.steps.count, 12))))
         withAnimation(.easeOut(duration: 0.3)) { if scorePop?.id == pop.id { scorePop = nil } }
     }
 
@@ -570,7 +576,8 @@ final class AppStore {
             let r: CheckinResult = try await api.send("POST", "/goals/\(goal.id)/checkin")
             lastPlay = r.play
             if let i = goals.firstIndex(where: { $0.id == goal.id }) { goals[i] = r.goal }
-            let pop = ScorePopData(chips: r.play.chips, mult: r.play.mult, score: r.play.score, label: r.play.label, coins: r.play.coins)
+            let pop = ScorePopData(chips: r.play.chips, mult: r.play.mult, score: r.play.score, label: r.play.label, coins: r.play.coins,
+                                   steps: r.play.jokerSteps, baseChips: r.play.baseChips)
             let asComplete = CompleteResult(blind: r.blind, coinsTotal: r.coinsTotal, dayTotal: r.dayTotal, newBadges: r.newBadges, play: r.play)
             await finishPlays([asComplete], pop: pop)
         } catch {

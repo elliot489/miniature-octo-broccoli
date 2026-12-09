@@ -607,29 +607,98 @@ struct Stripes: Shape {
 struct ScorePop: View {
     @Environment(\.theme) private var theme
     var result: ScorePopData
+    /// How many trace steps have landed so far (each lands on its joker note).
+    @State private var shown = 0
+    @State private var punch = false
+    @State private var done = false
 
-    func fmt(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v) }
+    private var steps: [TraceStep] { Array(result.steps.prefix(12)) }
+    private var finished: Bool { done || steps.isEmpty || result.chips == nil }
+    private var chipsNow: Double? {
+        guard result.chips != nil else { return nil }
+        if finished { return result.chips }
+        return shown == 0 ? (result.baseChips ?? steps[0].chips) : steps[shown - 1].chips
+    }
+    private var multNow: Double? {
+        guard result.mult != nil else { return nil }
+        if finished { return result.mult }
+        return shown == 0 ? 1 : steps[shown - 1].mult
+    }
+    private var current: TraceStep? { shown > 0 && shown <= steps.count ? steps[shown - 1] : nil }
 
     var body: some View {
         VStack(spacing: 10) {
             HStack(spacing: 14) {
-                if let chips = result.chips, let mult = result.mult {
-                    Text(fmt(chips)).foregroundStyle(theme.chipsLight)
+                if let chips = chipsNow, let mult = multNow {
+                    Text(Num.big(chips)).foregroundStyle(theme.chipsLight)
+                        .contentTransition(.numericText())
                     Text("×").foregroundStyle(theme.dim)
-                    Text(fmt(mult)).foregroundStyle(theme.multLight)
-                    Text("=").foregroundStyle(theme.dim)
+                    Text(Num.big(mult)).foregroundStyle(theme.multLight)
+                        .contentTransition(.numericText())
+                        .scaleEffect(punch ? 1.35 : 1)
+                    if finished { Text("=").foregroundStyle(theme.dim) }
                 }
-                Text("+" + Num.score(result.score))
+                if finished {
+                    Text("+" + Num.score(result.score))
+                        .transition(.scale(scale: 0.5).combined(with: .opacity))
+                }
             }
             .font(theme.display(64))
             .lineLimit(1)
-            Text(result.label).font(.system(size: 15)).foregroundStyle(theme.dim)
-            if result.coins > 0 {
+            .minimumScaleFactor(0.4)
+            if let st = current, !finished {
+                trigger(st).id(shown).transition(.scale(scale: 0.7).combined(with: .opacity))
+            } else {
+                Text(result.label).font(.system(size: 15)).foregroundStyle(theme.dim)
+            }
+            if result.coins > 0 && finished {
                 Text("+$\(result.coins)").font(theme.display(24)).foregroundStyle(theme.gold)
             }
         }
         .padding(.horizontal, 40).padding(.vertical, 26)
         .background(RoundedRectangle(cornerRadius: 24).fill(theme.rail.opacity(0.92)).shadow(radius: 30, y: 16))
+        .task(id: result.id) { await reveal() }
+    }
+
+    /// One trigger: the joker's name and what it did. xMult gets the Balatro treatment: a solid
+    /// mult-coloured tag and a punch on the mult number.
+    @ViewBuilder func trigger(_ st: TraceStep) -> some View {
+        HStack(spacing: 8) {
+            Text(st.name).font(.system(size: 15, weight: .semibold))
+            if st.isXMult {
+                Text(st.label.uppercased())
+                    .font(theme.display(20))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 3)
+                    .background(Capsule().fill(theme.mult))
+            } else {
+                Text(st.label).font(.system(size: 15))
+                    .foregroundStyle(st.label.contains("Chips") ? theme.chipsLight : st.label.contains("Mult") ? theme.multLight : theme.gold)
+            }
+        }
+        .foregroundStyle(theme.dim)
+    }
+
+    private func reveal() async {
+        guard result.chips != nil, !steps.isEmpty else { done = true; return }
+        shown = 0
+        done = false
+        try? await Task.sleep(for: .seconds(SoundBoard.firstStep))
+        for i in steps.indices {
+            if Task.isCancelled { return }
+            withAnimation(.spring(response: 0.18, dampingFraction: 0.6)) {
+                shown = i + 1
+                punch = steps[i].isXMult
+            }
+            if steps[i].isXMult {
+                try? await Task.sleep(for: .seconds(0.08))
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.5)) { punch = false }
+                try? await Task.sleep(for: .seconds(SoundBoard.stepGap - 0.08))
+            } else {
+                try? await Task.sleep(for: .seconds(SoundBoard.stepGap))
+            }
+        }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { done = true }
     }
 }
 

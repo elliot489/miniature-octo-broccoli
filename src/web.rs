@@ -29,6 +29,22 @@ fn num(v: f64) -> String {
         format!("{:.2}", v).trim_end_matches('0').to_string()
     }
 }
+/// Scores, chips and mult: plain below 1,000, scientific from 1,000 up (1735 -> "1.735e3").
+fn big(v: f64) -> String {
+    let a = v.abs();
+    if !(a >= 1000.0) || !a.is_finite() {
+        return num(v);
+    }
+    let mut e = a.log10().floor() as i32;
+    let mut m = (a / 10f64.powi(e) * 1000.0).round() / 1000.0;
+    if m >= 10.0 {
+        m /= 10.0;
+        e += 1;
+    }
+    let ms = format!("{m:.3}");
+    let ms = ms.trim_end_matches('0').trim_end_matches('.');
+    format!("{}{ms}e{e}", if v < 0.0 { "-" } else { "" })
+}
 fn fdate(d: &str) -> String {
     NaiveDate::parse_from_str(d, "%Y-%m-%d").map(|d| d.format("%a %-d %b %Y").to_string()).unwrap_or_else(|_| d.to_string())
 }
@@ -55,7 +71,7 @@ fn layout(conn: &Connection, active: &str, body: String) -> Html<String> {
     let blind = &score["blind"];
     let target = blind["target"].as_i64().unwrap_or(100).max(1);
     let total = score["total"].as_i64().unwrap_or(0);
-    let pct = (100 * total / target).min(100);
+    let pct = (100.0 * total as f64 / target as f64).min(100.0) as i64;
     let mut flash = String::new();
     if let Some(e) = kv_get(conn, "flash_err") {
         let _ = conn.execute("DELETE FROM kv WHERE key='flash_err'", []);
@@ -73,8 +89,10 @@ fn layout(conn: &Connection, active: &str, body: String) -> Html<String> {
 <title>Balatro Todo</title><link rel="stylesheet" href="/static/app.css"><script src="/static/htmx.min.js"></script></head>
 <body hx-boost="true"><header class="top"><nav>{nav}</nav><span class="spacer"></span>
 <span class="pill">Ante {ante}</span>
-<span class="pill" title="Daily blind">{total} / {target}</span><div class="blind"><i style="width:{pct}%"></i></div>
+<span class="pill" title="Daily blind">{} / {}</span><div class="blind"><i style="width:{pct}%"></i></div>
 <span class="pill coin">$ {coins}</span></header><main>{flash}{body}</main></body></html>"##,
+        big(total as f64),
+        big(target as f64),
         ante = blind["ante"].as_i64().unwrap_or(1),
         coins = svc::coins(conn),
     ))
@@ -87,25 +105,26 @@ fn render_play(p: &Value) -> String {
     let _ = write!(
         h,
         r#"<div class="eq"><span class="chips">{}</span><span class="op">&times;</span><span class="mult">{}</span><span class="op">=</span><span class="total" style="animation-delay:{}ms">{}</span></div>"#,
-        num(play["chips"].as_f64().unwrap_or(0.0)),
-        num(play["mult"].as_f64().unwrap_or(1.0)),
+        big(play["chips"].as_f64().unwrap_or(0.0)),
+        big(play["mult"].as_f64().unwrap_or(1.0)),
         400 + 350 * play["steps"].as_array().map_or(0, |a| a.len()),
-        num(play["score"].as_f64().unwrap_or(0.0))
+        big(play["score"].as_f64().unwrap_or(0.0))
     );
     if let Some(steps) = play["steps"].as_array() {
         for (i, st) in steps.iter().enumerate() {
             let _ = write!(
                 h,
-                r#"<div class="step" style="animation-delay:{}ms"><b>{}</b> {} &rarr; <span class="chips">{}</span> &times; <span class="mult">{}</span></div>"#,
+                r#"<div class="step{}" style="animation-delay:{}ms"><b>{}</b> {} &rarr; <span class="chips">{}</span> &times; <span class="mult">{}</span></div>"#,
+                if s(&st["label"]).split_whitespace().any(|w| w.len() > 1 && w.starts_with('x') && w[1..].parse::<f64>().is_ok()) { " xm" } else { "" },
                 300 + 350 * i,
                 esc(s(&st["name"])),
                 esc(s(&st["label"])),
-                num(st["chips"].as_f64().unwrap_or(0.0)),
-                num(st["mult"].as_f64().unwrap_or(0.0))
+                big(st["chips"].as_f64().unwrap_or(0.0)),
+                big(st["mult"].as_f64().unwrap_or(0.0))
             );
         }
     }
-    let _ = write!(h, r#"<div class="dim">+{} coins &middot; day total {}</div>"#, play["coins"], p["day_total"]);
+    let _ = write!(h, r#"<div class="dim">+{} coins &middot; day total {}</div>"#, play["coins"], big(p["day_total"].as_f64().unwrap_or(0.0)));
     if p["blind"]["just_beaten"] == true {
         let _ = write!(h, r#"<div class="coin"><b>Blind beaten!</b> +{} coins</div>"#, p["blind"]["reward"]);
     }
@@ -549,7 +568,7 @@ async fn page_stats(State(st): State<Shared>, Query(q): Query<HashMap<String, St
         radar_svg(&svc::radar(&conn, today, days).unwrap_or(json!({}))));
     b.push_str(r#"<h2>Daily score</h2><div class="panel"><table><tr><th>Date</th><th>Score</th><th>Blind</th><th>Plays</th></tr>"#);
     for r in svc::score_history(&conn, 14, today).unwrap_or(json!([])).as_array().unwrap().iter().rev() {
-        let _ = write!(b, "<tr><td>{}</td><td><b>{}</b></td><td>{}</td><td>{}</td></tr>", fdate(s(&r["date"])), r["score"], if r["beaten"] == 1 { "&#10003; beaten" } else if s(&r["date"]) == today.to_string() { "in progress" } else { "missed" }, r["plays"]);
+        let _ = write!(b, "<tr><td>{}</td><td><b>{}</b></td><td>{}</td><td>{}</td></tr>", fdate(s(&r["date"])), big(r["score"].as_f64().unwrap_or(0.0)), if r["beaten"] == 1 { "&#10003; beaten" } else if s(&r["date"]) == today.to_string() { "in progress" } else { "missed" }, r["plays"]);
     }
     b.push_str("</table></div>");
     layout(&conn, "/stats", b)
@@ -768,4 +787,19 @@ pub fn router(st: Shared) -> Router {
         .route("/static/htmx.min.js", get(htmx))
         .merge(protected)
         .with_state(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::big;
+
+    #[test]
+    fn big_numbers_go_scientific() {
+        assert_eq!(big(999.0), "999");
+        assert_eq!(big(7.5), "7.5");
+        assert_eq!(big(1735.0), "1.735e3");
+        assert_eq!(big(2000.0), "2e3");
+        assert_eq!(big(99996.0), "1e5");
+        assert_eq!(big(4_210_000_000.0), "4.21e9");
+    }
 }

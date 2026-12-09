@@ -1107,6 +1107,7 @@ fn record_play(conn: &Connection, now: NaiveDateTime, p: PlayInput) -> R<Value> 
         has_goal: p.has_goal,
         in_project: p.in_project,
         final_step: p.final_step,
+        blinds_beaten: conn.query_row("SELECT COUNT(*) FROM blinds WHERE beaten_at IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u32,
     };
     let res = scoring::score_play(&ctx, &owned_jokers(conn)?);
     conn.execute(

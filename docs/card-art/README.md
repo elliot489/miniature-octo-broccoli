@@ -2,8 +2,24 @@
 
 Built into the server and the macOS app (see GUIDE.md for the API). Every SVG takes its colours from theme variables (`--k` ink, `--p` paper, `--c` chips, `--m` mult, `--g` gold, `--l` green, `--st1..4` steel), so one file works for Felt, Vice Nights and Vice Day. The overview PNGs show all three.
 
-## Jokers (22, `jokers/`)
-Each existing joker in `seed/jokers.json` gets an illustration in place of the big letter. Mechanics are unchanged. The frame colour shows rarity: chips colour for common, green for uncommon, mult colour for rare, and a spectrum for legendary. `jokers/art-only/` has just the illustration, for the small joker slots.
+## Jokers (28, `jokers/`)
+Each joker in `seed/jokers.json` gets an illustration in place of the big letter. The frame colour shows rarity: chips colour for common, green for uncommon, mult colour for rare, and a spectrum for legendary. `jokers/art-only/` has just the illustration, for the small joker slots.
+
+### xMult jokers (multiply Mult, so scores scale into the billions)
+| Joker | Rarity | Buff |
+|---|---|---|
+| Goal Getter | Uncommon | x1.5 Mult on anything linked to a goal |
+| Glass Cannon | Uncommon | x3 Mult on Glass cards (not once they shatter); stacks with Glass for x6 |
+| Kaleidoscope | Uncommon | x2 Mult on any card wearing an edition |
+| Rally | Uncommon | x0.25 Mult for each play already made today (6th play: x2.25) |
+| Ribbon Cutter, Jackpot, Perfectionist | Rare | x2 Mult on their conditions |
+| Closer | Rare | x1.5 Mult from the 5th play of the day on |
+| Hot Hand | Rare | x0.5 Mult per day of blind streak (10 days: x6) |
+| Ensemble | Rare | x0.5 Mult per other joker held (4 others: x3) |
+| Midas | Legendary | x1.25 Mult on everything |
+| Compound Interest | Legendary | x0.1 Mult per blind ever beaten (50 blinds: x6) |
+
+Scaling jokers stay silent until they have something to multiply. Order matters: put +Mult jokers left of xMult jokers. Scores, chips and mult of 1,000 or more show in scientific form (1735 is 1.735e3).
 
 ## Enhancements (one per task card, `wrappers/enhancement-*.svg`)
 | Wrapper | Buff | Rule |
