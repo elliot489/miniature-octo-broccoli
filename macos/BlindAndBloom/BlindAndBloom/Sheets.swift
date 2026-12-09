@@ -97,7 +97,7 @@ struct TaskEditSheet: View {
                 Stepper(sets > 1 ? "Done in \(sets) sets (each set is its own play)" : "One go (no sets)", value: $sets, in: 1...20)
                 AreaPicker(area: $area)
                 OptionalDate(label: "Due date", date: $due)
-                OptionalDate(label: "Not before", date: $scheduled)
+                OptionalDate(label: "Scheduled for", date: $scheduled)
                 Picker("Goal", selection: $goalId) {
                     Text("None").tag(0)
                     ForEach(store.goals.filter { $0.status == "active" }) { g in Text(g.title).tag(g.id) }

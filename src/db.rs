@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_projects_remove_habits.sql"),
     include_str!("../migrations/0003_wrappers_packs_habit_goals.sql"),
+    include_str!("../migrations/0004_returned_pile_and_dealing.sql"),
 ];
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {

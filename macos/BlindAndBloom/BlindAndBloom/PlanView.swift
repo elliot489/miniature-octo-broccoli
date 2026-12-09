@@ -47,11 +47,44 @@ struct PlanView: View {
 
 // MARK: - Queue
 
+/// Where a task sits on the calendar. Sections only show when they hold something.
+enum DueBucket: String, CaseIterable, Identifiable {
+    case today = "Today", tomorrow = "Tomorrow", thisWeek = "This week", nextWeek = "Next week", later = "Later", anytime = "Anytime"
+    var id: String { rawValue }
+
+    var note: String {
+        switch self {
+        case .today: return "Dealt into today's hand"
+        case .anytime: return "The deck, top first. Drag to reorder"
+        default: return "Not in the deck yet. Draw one early if you like"
+        }
+    }
+
+    static func of(_ task: TaskItem, now: Date = Date()) -> DueBucket {
+        guard let d = Dates.parse(task.scheduledDate) else { return .anytime }
+        let cal = Dates.calendar
+        let today = cal.startOfDay(for: now)
+        let day = cal.startOfDay(for: d)
+        if day <= today { return .today }
+        if day == cal.date(byAdding: .day, value: 1, to: today) { return .tomorrow }
+        let next = Dates.nextMonday
+        if day < next { return .thisWeek }
+        if day < cal.date(byAdding: .day, value: 7, to: next)! { return .nextWeek }
+        return .later
+    }
+}
+
 struct QueueList: View {
     @Environment(AppStore.self) private var store
     @Environment(\.theme) private var theme
     @State private var editing: TaskItem?
     @State private var splitting: TaskItem?
+
+    func tasks(in b: DueBucket) -> [TaskItem] {
+        let ts = store.queue.filter { DueBucket.of($0) == b }
+        // dated sections run by date; the deck keeps its own order
+        return b == .anytime ? ts : ts.sorted { ($0.scheduledDate ?? "") < ($1.scheduledDate ?? "") }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -63,25 +96,32 @@ struct QueueList: View {
                     .padding(.horizontal, 56)
             }
             if store.queue.isEmpty {
-                Text("The queue is empty. New tasks join the end of it, and you draw today's hand from the top.")
+                Text("Nothing planned. New tasks go to the bottom of the deck; give one a day and it waits here until then.")
                     .foregroundStyle(theme.dim)
                     .padding(.horizontal, 56).padding(.top, 20)
                 Spacer()
             } else {
                 List {
-                    ForEach(store.queue) { t in
-                        QueueRow(task: t, onEdit: { editing = t }, onSplit: { splitting = t })
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 44, bottom: 0, trailing: 44))
-                    }
-                    .onMove { from, to in
-                        var ids = store.queue.map(\.id)
-                        ids.move(fromOffsets: from, toOffset: to)
-                        var moved = store.queue
-                        moved.move(fromOffsets: from, toOffset: to)
-                        store.queue = moved
-                        Task { await store.reorderQueue(ids) }
+                    ForEach(DueBucket.allCases) { b in
+                        let ts = tasks(in: b)
+                        if !ts.isEmpty {
+                            Section {
+                                ForEach(ts) { t in
+                                    QueueRow(task: t, onEdit: { editing = t }, onSplit: { splitting = t })
+                                        .listRowBackground(Color.clear)
+                                        .listRowSeparator(.hidden)
+                                        .listRowInsets(EdgeInsets(top: 0, leading: 44, bottom: 0, trailing: 44))
+                                }
+                                .onMove(perform: b == .anytime ? { from, to in moveInDeck(ts, from, to) } : nil)
+                            } header: {
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text(b.rawValue).font(theme.heading(20)).foregroundStyle(theme.ink)
+                                    Text("\(ts.count)").font(.system(size: 13, weight: .semibold)).foregroundStyle(theme.gold)
+                                    Text(b.note).font(.system(size: 12)).foregroundStyle(theme.dim)
+                                }
+                                .padding(.leading, 56 - 44 + 12).padding(.top, 14).padding(.bottom, 4)
+                            }
+                        }
                     }
                 }
                 .listStyle(.plain)
@@ -90,6 +130,19 @@ struct QueueList: View {
         }
         .sheet(item: $editing) { t in TaskEditSheet(task: t).environment(\.theme, theme) }
         .sheet(item: $splitting) { t in SplitSheet(task: t).environment(\.theme, theme) }
+    }
+
+    /// Reorder within the Anytime section, keeping the rest of the queue where it was.
+    func moveInDeck(_ section: [TaskItem], _ from: IndexSet, _ to: Int) {
+        var ids = section.map(\.id)
+        ids.move(fromOffsets: from, toOffset: to)
+        let pos = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        var moved = store.queue
+        let slots = moved.indices.filter { pos[moved[$0].id] != nil }
+        let ordered = moved.filter { pos[$0.id] != nil }.sorted { pos[$0.id]! < pos[$1.id]! }
+        for (slot, t) in zip(slots, ordered) { moved[slot] = t }
+        store.queue = moved
+        Task { await store.reorderQueue(ids) }
     }
 }
 
@@ -107,7 +160,7 @@ struct QueueRow: View {
         var parts: [String] = []
         if let a = task.area { parts.append(a) }
         if let p = task.path, !p.isEmpty { parts.append(p.joined(separator: " › ")) }
-        if let s = task.scheduledDate, task.ready == false { parts.append("from \(Dates.friendly(s) ?? s)") }
+        if let s = task.scheduledDate, task.ready == false { parts.append("for \(Dates.friendly(s) ?? s)") }
         if let d = Dates.friendly(task.dueDate) { parts.append("due \(d)") }
         if let g = task.goalId, let goal = store.goals.first(where: { $0.id == g }) { parts.append(goal.title) }
         return parts.joined(separator: " · ")
@@ -124,6 +177,8 @@ struct QueueRow: View {
                     }
                     if inHand {
                         Text("in hand").font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.gold)
+                    } else if task.returned == true {
+                        Text("returned").font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.dim)
                     }
                 }
                 if !subtitle.isEmpty {
@@ -138,6 +193,7 @@ struct QueueRow: View {
                 }
                 QuietButton("Top") { Task { await store.moveToTop(task.id) } }
                 Menu {
+                    ScheduleMenu(task: task)
                     Button("Edit…", action: onEdit)
                     Button("Split into subtasks…", action: onSplit)
                     Divider()
@@ -158,10 +214,31 @@ struct QueueRow: View {
         .contextMenu {
             Button("Draw into today's hand") { Task { await store.drawTask(task.id) } }
             Button("Move to top") { Task { await store.moveToTop(task.id) } }
+            ScheduleMenu(task: task)
             Button("Edit…", action: onEdit)
             Button("Split into subtasks…", action: onSplit)
             Divider()
             Button("Drop") { Task { await store.drop(task) } }
+        }
+    }
+}
+
+/// Schedule submenu for a task row.
+struct ScheduleMenu: View {
+    @Environment(AppStore.self) private var store
+    var task: TaskItem
+
+    var body: some View {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        Menu("Schedule") {
+            Button("Today") { Task { await store.schedule(task.id, today) } }
+            Button("Tomorrow") { Task { await store.schedule(task.id, cal.date(byAdding: .day, value: 1, to: today)) } }
+            Button("Next week") { Task { await store.schedule(task.id, Dates.nextMonday) } }
+            if task.scheduledDate != nil {
+                Divider()
+                Button("Anytime (back in the deck)") { Task { await store.schedule(task.id, nil) } }
+            }
         }
     }
 }
