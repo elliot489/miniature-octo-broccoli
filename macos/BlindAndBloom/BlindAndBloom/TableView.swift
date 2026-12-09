@@ -108,8 +108,12 @@ struct HandFan: View {
                 // Hover only changes stacking, never the card's shape or place: moving a hovered
                 // card can slide it out from under the pointer, which ends the hover and
                 // flickers at the ends of the fan. Only a dragged card straightens.
+                let angle = isDragged ? 0 : off * tilt
                 PlayingCard(task: task, width: cardW, selected: isSel, liftOnHover: false)
-                    .rotationEffect(.degrees(isDragged ? 0 : off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
+                    .rotationEffect(.degrees(angle), anchor: UnitPoint(x: 0.5, y: 1.2))
+                    // the click area is the card as drawn: lifted if selected, then tilted about
+                    // the same point, so its edges match what the pointer sees across the fan
+                    .contentShape(CardHitShape(lift: isSel ? 34 : 0, radians: angle * .pi / 180))
                     .offset(x: isDragged ? dragX : 0, y: isDragged ? -20 : CGFloat(off * off * drop))
                     // cards stack left to right, so every card's left strip stays clickable;
                     // the hovered card is drawn again on top by the overlay below, which
@@ -167,6 +171,22 @@ struct HandFan: View {
             }
         }
         .frame(height: cardW * 1.38 + 60 + CGFloat(half * half * drop) * 0.5)
+    }
+}
+
+/// A card's face in the hand: its frame raised by `lift`, then turned by `radians` about the
+/// point the fan turns cards around (centre, 1.2 card heights down).
+struct CardHitShape: Shape {
+    var lift: CGFloat
+    var radians: Double
+
+    func path(in rect: CGRect) -> Path {
+        let anchor = CGPoint(x: rect.midX, y: rect.minY + rect.height * 1.2)
+        let t = CGAffineTransform(translationX: anchor.x, y: anchor.y)
+            .rotated(by: radians)
+            .translatedBy(x: -anchor.x, y: -anchor.y)
+        return Path(roundedRect: rect.offsetBy(dx: 0, dy: -lift), cornerRadius: rect.width * 16 / 212)
+            .applying(t)
     }
 }
 
