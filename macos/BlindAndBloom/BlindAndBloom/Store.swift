@@ -254,11 +254,19 @@ final class AppStore {
 
     var openHand: [TaskItem] { (today?.hand ?? []).filter { !$0.isDone } }
     var queueCount: Int { queue.filter { $0.ready ?? true }.count }
+    /// Cards left to draw: ready, not in hand, not in the returned pile.
+    var deckCount: Int {
+        if let n = today?.deckCount { return n }
+        let inHand = Set((today?.hand ?? []).map(\.id))
+        return queue.filter { ($0.ready ?? true) && $0.returned != true && !inHand.contains($0.id) }.count
+    }
+    var returnedPile: [TaskItem] { today?.returned ?? [] }
 
     // MARK: - Tasks
 
-    func addTask(title: String, effort: Int, area: String?, dueDate: Date? = nil, goalId: Int? = nil, top: Bool = false, sets: Int = 1) async -> Bool {
+    func addTask(title: String, effort: Int, area: String?, dueDate: Date? = nil, scheduled: Date? = nil, goalId: Int? = nil, top: Bool = false, sets: Int = 1) async -> Bool {
         var body: [String: Any] = ["title": title, "effort": effort]
+        if let scheduled { body["scheduled_date"] = Dates.string(scheduled) }
         if sets > 1 { body["sets"] = sets }
         if let area, !area.isEmpty { body["area"] = area }
         if let dueDate { body["due_date"] = Dates.string(dueDate) }
@@ -281,12 +289,38 @@ final class AppStore {
         }
     }
 
+    /// Fill the hand up to the hand size.
     func draw() async {
         await run {
             try await self.api.call("POST", "/hand/draw", body: [:])
             SoundBoard.shared.draw()
             await self.refreshCore()
         }
+    }
+
+    /// One card off the top of the deck, however full the hand is.
+    func drawOne() async {
+        await run {
+            try await self.api.call("POST", "/hand/draw", body: ["count": 1, "force": true])
+            SoundBoard.shared.draw()
+            await self.refreshCore()
+        }
+    }
+
+    /// Shuffle the returned pile back into the bottom of the deck.
+    func returnPileToDeck() async {
+        let n = returnedPile.count
+        guard n > 0 else { return }
+        await run {
+            try await self.api.call("POST", "/returned/to-deck")
+            await self.refreshCore()
+            self.toast = Toast(text: n == 1 ? "1 card back in the deck, at the bottom" : "\(n) cards back in the deck, at the bottom")
+        }
+    }
+
+    /// Set (or clear) the day a task is scheduled for.
+    func schedule(_ id: Int, _ day: Date?) async {
+        await patchTask(id, ["scheduled_date": day.map { Dates.string($0) as Any } ?? NSNull()])
     }
 
     func drawTask(_ id: Int) async {
@@ -327,7 +361,7 @@ final class AppStore {
                 self.selectedCards.remove(t.id)
             }
             await self.refreshCore()
-            if cards.count > 1 { self.toast = Toast(text: "Returned \(cards.count) cards to the queue") }
+            if cards.count > 1 { self.toast = Toast(text: "Returned \(cards.count) cards to the pile") }
         }
     }
 

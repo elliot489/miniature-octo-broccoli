@@ -34,7 +34,7 @@ struct TableView: View {
                     // Centred when there's room; at narrow widths it slides right so it never
                     // touches the played pile (56 + 230) and stays clear of the deck.
                     let qaLeft: CGFloat = 56 + 230 + 24
-                    let qaRight: CGFloat = geo.size.width - 56 - 120 - 24
+                    let qaRight: CGFloat = geo.size.width - 56 - 120 - 24 - 110 - 24
                     let qaWidth = max(200, min(340, qaRight - qaLeft))
                     QuickAdd(compact: true)
                         .frame(width: qaWidth)
@@ -47,6 +47,9 @@ struct TableView: View {
 
                     Deck()
                         .position(x: geo.size.width - 56 - 60, y: geo.size.height - 110)
+
+                    ReturnedPile()
+                        .position(x: geo.size.width - 56 - 120 - 24 - 55, y: geo.size.height - 110)
 
                     if let pop = store.scorePop {
                         ScorePop(result: pop)
@@ -67,18 +70,49 @@ struct HandFan: View {
     var width: CGFloat
     var maxCardHeight: CGFloat
 
+    @State private var hovered: Int?
+
+    /// Card width, gap between neighbours (negative once they overlap) and tilt per card.
+    /// Up to about seven cards sit side by side; past that they bunch up to stay on the table,
+    /// and the fan flattens so twenty cards still fit.
+    static func layout(n: Int, width: CGFloat, maxCardHeight: CGFloat) -> (cardW: CGFloat, spacing: CGFloat, tilt: Double) {
+        let half = max(1, Double(n - 1) / 2)
+        let tilt = min(5.5, 16 / half)
+        let byHeight = max(120, (maxCardHeight - 40) / 1.38)
+        var cardW = min(212, byHeight, max(150, (width - 160) / CGFloat(max(n, 1)) + 12))
+        // rotating about a point below the card swings the outer cards out by about this much
+        let swing = { (w: CGFloat) in 0.75 * w * 1.38 * CGFloat(sin(tilt * half * .pi / 180)) }
+        var room = max(320, width - 120 - 2 * swing(cardW))
+        cardW = min(cardW, max(150, room / CGFloat(max(n, 1)) + 12))
+        room = max(320, width - 120 - 2 * swing(cardW))
+        guard n > 1 else { return (cardW, 0, tilt) }
+        let fits = (room - cardW) / CGFloat(n - 1) - cardW
+        return (cardW, min(-12, fits), tilt)
+    }
+
     var body: some View {
         let cards = store.openHand
         let n = cards.count
-        let cardW = min(212, max(120, (width - 200) / CGFloat(max(n, 1)) + 14), max(120, (maxCardHeight - 40) / 1.38))
-        HStack(spacing: -12) {
+        let (cardW, spacing, tilt) = Self.layout(n: n, width: width, maxCardHeight: maxCardHeight)
+        let half = max(1, Double(n - 1) / 2)
+        let drop = min(6, 48 / (half * half))
+        let crowded = spacing < -cardW * 0.4
+        HStack(spacing: spacing) {
             ForEach(Array(cards.enumerated()), id: \.element.id) { i, task in
                 let off = Double(i) - Double(n - 1) / 2
                 let isSel = store.selectedCards.contains(task.id)
+                let lifted = isSel || hovered == task.id
                 PlayingCard(task: task, width: cardW, selected: isSel)
-                    .rotationEffect(.degrees(off * 5.5), anchor: UnitPoint(x: 0.5, y: 1.2))
-                    .offset(y: CGFloat(off * off) * 6)
-                    .zIndex(isSel ? 10 + Double(i) : Double(i))
+                    // a picked card straightens and comes to the front so it can be read
+                    .scaleEffect(isSel && crowded ? 1.08 : 1, anchor: .bottom)
+                    .rotationEffect(.degrees(lifted && crowded ? 0 : off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
+                    .offset(y: CGFloat(off * off * drop))
+                    .zIndex(isSel ? 1000 + Double(i) : (hovered == task.id ? 500 : Double(i)))
+                    .onHover { h in
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            if h { hovered = task.id } else if hovered == task.id { hovered = nil }
+                        }
+                    }
                     .onTapGesture(count: 2) { Task { await store.play(task) } }
                     .onTapGesture {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { store.toggleSelected(task.id) }
@@ -89,14 +123,14 @@ struct HandFan: View {
                     .accessibilityAction(named: "Play card") { Task { await store.play(task) } }
                     .contextMenu {
                         Button("Play card") { Task { await store.play(task) } }
-                        Button("Return to queue") { Task { await store.returnCard(task.id) } }
+                        Button("Return to pile") { Task { await store.returnCard(task.id) } }
                         Button("Select all cards") { store.selectAll() }
                         Divider()
                         Button("Drop") { Task { await store.drop(task) } }
                     }
             }
         }
-        .frame(height: cardW * 1.38 + 60)
+        .frame(height: cardW * 1.38 + 60 + CGFloat(half * half * drop) * 0.5)
     }
 }
 
@@ -248,11 +282,11 @@ struct EmptyHand: View {
         VStack(spacing: 16) {
             Text(store.today?.hand.isEmpty == false ? "Hand cleared" : "Draw your hand")
                 .font(theme.heading(34))
-            Text(store.queueCount == 0
-                 ? "Your queue is empty. Add a task above, then draw."
-                 : "\(store.queueCount) in the queue. Draw up to \(store.today?.handSize ?? 5) cards for today.")
+            Text(store.deckCount == 0
+                 ? "Your deck is empty. Add a task below, or draw a scheduled one from Plan."
+                 : "\(store.deckCount) in the deck. Draw a hand of \(store.today?.handSize ?? 5), or click the deck for one card at a time.")
                 .foregroundStyle(theme.dim)
-            if store.queueCount > 0 {
+            if store.deckCount > 0 {
                 Button { Task { await store.draw() } } label: {
                     Text("Draw a hand").font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(theme.accentInk)
@@ -477,8 +511,7 @@ struct Deck: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
-        let n = store.queueCount
-        let room = (store.today?.handSize ?? 5) - store.openHand.count
+        let n = store.deckCount
         VStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12).fill(theme.deck2).offset(x: 8, y: 8)
@@ -494,15 +527,67 @@ struct Deck: View {
             .shadow(color: .black.opacity(0.5), radius: 14, y: 10)
             // The stacked layers and shadow sit outside the frame; keep the label clear of them.
             .padding(.bottom, 14)
-            Text(n == 0 ? "Queue empty" : (room > 0 ? "Draw · \(n) in queue" : "\(n) in queue"))
+            Text(n == 0 ? "Deck empty" : "Draw · \(n) in deck")
                 .font(.system(size: 13)).foregroundStyle(theme.dim)
         }
         .contentShape(Rectangle())
-        .onTapGesture { if n > 0 && room > 0 { Task { await store.draw() } } }
+        .onTapGesture { if n > 0 { Task { await store.drawOne() } } }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { if n > 0 && room > 0 { Task { await store.draw() } } }
-        .help(room > 0 ? "Draw up to \(room) card\(room == 1 ? "" : "s") from the top of the queue" : "Your hand is full")
+        .accessibilityLabel("Deck, \(n) cards")
+        .accessibilityAction { if n > 0 { Task { await store.drawOne() } } }
+        .help(n > 0 ? "Draw one card from the top of the deck" : "Nothing left to draw. Scheduled tasks wait on the Plan page.")
+    }
+}
+
+/// Cards sent back from the hand. They stay out of the deck until this pile is clicked,
+/// which shuffles them back in at the bottom.
+struct ReturnedPile: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let pile = store.returnedPile
+        let n = pile.count
+        VStack(spacing: 12) {
+            ZStack {
+                if n == 0 {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(theme.dash, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                } else {
+                    ForEach(0..<min(n, 3), id: \.self) { k in
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(LinearGradient(colors: [theme.paper1, theme.paper2], startPoint: .top, endPoint: .bottom))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.08)))
+                            .rotationEffect(.degrees(Double(k) * -4 + 4))
+                            .offset(x: CGFloat(k) * 3, y: CGFloat(k) * 3)
+                    }
+                    if let top = pile.last {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(top.baseChips)").font(theme.display(20)).foregroundStyle(theme.chips)
+                            Spacer(minLength: 0)
+                            Text(top.title).font(theme.heading(12)).foregroundStyle(theme.cardInk)
+                                .lineLimit(4).minimumScaleFactor(0.7)
+                        }
+                        .padding(9)
+                        .frame(width: 86, height: 118, alignment: .topLeading)
+                    }
+                }
+            }
+            .frame(width: 86, height: 118)
+            .shadow(color: .black.opacity(n == 0 ? 0 : 0.4), radius: 10, y: 8)
+            .padding(.bottom, 14)
+            Text(n == 0 ? "Returned" : "Returned · \(n)")
+                .font(.system(size: 13)).foregroundStyle(theme.dim)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { Task { await store.returnPileToDeck() } }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("Returned pile, \(n) cards")
+        .accessibilityAction { Task { await store.returnPileToDeck() } }
+        .help(n == 0 ? "Cards you return from the hand wait here, out of the deck"
+                     : "Shuffle \(n) returned card\(n == 1 ? "" : "s") back into the bottom of the deck")
     }
 }
 
@@ -558,6 +643,7 @@ struct QuickAdd: View {
     @State private var title = ""
     @State private var effort = 2
     @State private var area = ""
+    @State private var when: Date?
     @State private var busy = false
     @FocusState private var focused: Bool
 
@@ -582,6 +668,7 @@ struct QuickAdd: View {
                     .fixedSize()
                     .font(.system(size: 12))
                 }
+                WhenMenu(date: $when)
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -594,12 +681,61 @@ struct QuickAdd: View {
         guard !t.isEmpty else { return }
         busy = true
         Task {
-            if await store.addTask(title: t, effort: effort, area: area) {
+            if await store.addTask(title: t, effort: effort, area: area, scheduled: when) {
                 title = ""
-                store.toast = Toast(text: "Added to the end of the queue")
+                if let when, Calendar.current.isDateInToday(when) {
+                    store.toast = Toast(text: "Scheduled for today: dealt into your hand")
+                } else if let when {
+                    store.toast = Toast(text: "Scheduled for \(Dates.friendly(Dates.string(when)) ?? Dates.string(when)). Find it on the Plan page")
+                } else {
+                    store.toast = Toast(text: "Added to the bottom of the deck")
+                }
+                when = nil
             }
             busy = false
             focused = true
+        }
+    }
+}
+
+/// Pick the day a task is for: anytime (in the deck), today (dealt now), tomorrow, next week,
+/// or a date from a calendar.
+struct WhenMenu: View {
+    @Environment(\.theme) private var theme
+    @Binding var date: Date?
+    @State private var picking = false
+    @State private var picked = Date()
+
+    var label: String {
+        guard let date else { return "Anytime" }
+        let s = Dates.friendly(Dates.string(date)) ?? Dates.string(date)
+        return s.prefix(1).uppercased() + s.dropFirst()
+    }
+
+    var body: some View {
+        Menu {
+            Button("Anytime (in the deck)") { date = nil }
+            Divider()
+            Button("Today") { date = Calendar.current.startOfDay(for: Date()) }
+            Button("Tomorrow") { date = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: Date())) }
+            Button("Next week") { date = Dates.nextMonday }
+            Button("Pick a date…") { picked = date ?? Date(); picking = true }
+        } label: {
+            Label(label, systemImage: "calendar")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .font(.system(size: 12))
+        .help("When is it for? Today's tasks are dealt into the hand; later ones wait on the Plan page.")
+        .popover(isPresented: $picking) {
+            VStack(alignment: .trailing, spacing: 10) {
+                DatePicker("", selection: $picked, in: Calendar.current.startOfDay(for: Date())..., displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+                    .labelsHidden()
+                Button("Schedule") { date = Calendar.current.startOfDay(for: picked); picking = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(14)
         }
     }
 }

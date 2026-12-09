@@ -401,9 +401,15 @@ pub fn patch_task(conn: &Connection, id: i64, b: &Value, now: NaiveDateTime) -> 
     if has(b, "scheduled_date") {
         // an explicit date detaches any anchor
         conn.execute(
-            "UPDATE tasks SET scheduled_date=?1, anchor_goal_id=NULL, anchor_edge=NULL, anchor_offset=0 WHERE id=?2",
+            "UPDATE tasks SET scheduled_date=?1, dealt_on=NULL, anchor_goal_id=NULL, anchor_edge=NULL, anchor_offset=0 WHERE id=?2",
             params![opt_date(b, "scheduled_date")?, id],
         )?;
+        // moved to a later day: it leaves today's hand and waits for its day
+        if let Some(d) = opt_date(b, "scheduled_date")? {
+            if d > ds(now.date()) {
+                conn.execute("DELETE FROM hand WHERE date=?1 AND task_id=?2", params![ds(now.date()), id])?;
+            }
+        }
         changes.push("scheduled_date".into());
     }
     if has(b, "due_date") {
@@ -603,6 +609,7 @@ pub fn queue(conn: &Connection, today: NaiveDate, include_parents: bool) -> R<Va
         let id = r["id"].as_i64().unwrap();
         r["path"] = json!(task_path(conn, id));
         r["overdue"] = json!(r["due_date"].as_str().map_or(false, |d| d < t.as_str()));
+        r["returned"] = json!(!r["returned_at"].is_null());
     }
     let (mut ready, mut later): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| r["ready"] == true);
     later.sort_by(|a, b| a["scheduled_date"].as_str().cmp(&b["scheduled_date"].as_str()));
@@ -670,13 +677,15 @@ pub fn hand_draw(conn: &Connection, today: NaiveDate, ids: Option<Vec<i64>>, cou
             ids
         }
         None => {
-            let n = count.unwrap_or(room).min(room);
+            // From the deck: up to the free slots, or, forced, exactly `count` (one by default)
+            // however full the hand is.
+            let n = if force { count.unwrap_or(1) } else { count.unwrap_or(room).min(room) };
             let q = queue(conn, today, false)?;
             let in_hand: HashSet<i64> = hand_tasks(conn, today)?.iter().map(|t| t["id"].as_i64().unwrap()).collect();
             q.as_array()
                 .unwrap()
                 .iter()
-                .filter(|t| t["ready"] == true)
+                .filter(|t| t["ready"] == true && t["returned"] == false)
                 .map(|t| t["id"].as_i64().unwrap())
                 .filter(|i| !in_hand.contains(i))
                 .take(n.max(0) as usize)
@@ -689,15 +698,66 @@ pub fn hand_draw(conn: &Connection, today: NaiveDate, ids: Option<Vec<i64>>, cou
             return bad(format!("task {id} is not queued"));
         }
         conn.execute("INSERT OR IGNORE INTO hand(date,task_id) VALUES(?1,?2)", params![d, id])?;
+        conn.execute("UPDATE tasks SET returned_at=NULL WHERE id=?1", [id])?;
     }
     Ok(json!({"drawn": picks, "hand_size": hand_size(conn)}))
 }
 
-pub fn hand_return(conn: &Connection, today: NaiveDate, id: i64) -> R<Value> {
-    conn.execute(
+/// Cards that can be drawn from the deck: ready, not in today's hand, not in the returned pile.
+/// Tasks scheduled for a later day stay out of the deck until their day.
+pub fn deck(conn: &Connection, today: NaiveDate) -> R<Vec<Value>> {
+    let in_hand: HashSet<i64> = hand_tasks(conn, today)?.iter().map(|t| t["id"].as_i64().unwrap()).collect();
+    Ok(queue(conn, today, false)?
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["ready"] == true && t["returned"] == false && !in_hand.contains(&t["id"].as_i64().unwrap()))
+        .cloned()
+        .collect())
+}
+
+/// Deal every task scheduled for today (or an earlier day and still open) into today's hand,
+/// whatever the hand size. Each task is dealt once a day, so a card the player returns stays out.
+pub fn deal_scheduled(conn: &Connection, today: NaiveDate) -> R<Vec<i64>> {
+    let t = ds(today);
+    let ids: Vec<i64> = deck(conn, today)?
+        .iter()
+        .filter(|r| r["scheduled_date"].as_str().map_or(false, |d| d <= t.as_str()))
+        .filter(|r| r["dealt_on"].as_str() != Some(t.as_str()))
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    for id in &ids {
+        conn.execute("INSERT OR IGNORE INTO hand(date,task_id) VALUES(?1,?2)", params![t, id])?;
+        conn.execute("UPDATE tasks SET dealt_on=?1 WHERE id=?2", params![t, id])?;
+    }
+    Ok(ids)
+}
+
+/// Cards waiting in the returned pile, oldest first.
+pub fn returned_pile(conn: &Connection) -> R<Vec<Value>> {
+    Ok(query_json(conn, &format!("{TASK_SQL} WHERE t.status='queued' AND t.returned_at IS NOT NULL ORDER BY t.returned_at, t.id"), &[])?)
+}
+
+/// Shuffle the returned pile back into the deck, at the bottom, in the order the cards came back.
+pub fn returned_to_deck(conn: &Connection) -> R<Value> {
+    let ids: Vec<i64> = returned_pile(conn)?.iter().map(|t| t["id"].as_i64().unwrap()).collect();
+    for id in &ids {
+        conn.execute("UPDATE tasks SET returned_at=NULL, queue_rank=?1 WHERE id=?2", params![next_rank(conn), id])?;
+    }
+    conn.execute("UPDATE tasks SET returned_at=NULL WHERE returned_at IS NOT NULL", [])?;
+    Ok(json!({"returned_to_deck": ids}))
+}
+
+pub fn hand_return(conn: &Connection, now: NaiveDateTime, id: i64) -> R<Value> {
+    let today = now.date();
+    let n = conn.execute(
         "DELETE FROM hand WHERE date=?1 AND task_id=?2 AND task_id IN (SELECT id FROM tasks WHERE status='queued')",
         params![ds(today), id],
     )?;
+    if n > 0 {
+        // into the returned pile, out of the deck until the pile goes back
+        conn.execute("UPDATE tasks SET returned_at=?1 WHERE id=?2", params![ts(now), id])?;
+    }
     Ok(json!({"returned": id}))
 }
 
@@ -1677,12 +1737,15 @@ pub fn radar(conn: &Connection, today: NaiveDate, days: i64) -> R<Value> {
 
 pub fn today_view(conn: &Connection, now: NaiveDateTime) -> R<Value> {
     let today = now.date();
+    deal_scheduled(conn, today)?;
     let score = score_today(conn, today)?;
     Ok(json!({
         "date": ds(today),
         "score": score,
         "hand_size": hand_size(conn),
         "hand": hand_tasks(conn, today)?,
+        "deck_count": deck(conn, today)?.len(),
+        "returned": returned_pile(conn)?,
         "projects": list_projects(conn, today, Some("active"))?,
         "jokers": jokers_state(conn)?["owned"],
         "stats": stats(conn, today)?,
@@ -2259,6 +2322,11 @@ pub fn demo_generate(conn: &Connection, now: NaiveDateTime, count: i64) -> R<Val
         if rng.gen_ratio(1, 3) {
             b["due_date"] = json!(ds(now.date() + Duration::days(rng.gen_range(-3..7))));
         }
+        if rng.gen_ratio(1, 4) {
+            // scheduled: today's are dealt straight into the hand, later ones wait on the Plan page
+            let days = [0, 0, 1, 2, 4, 8, 12, 25][rng.gen_range(0..8)];
+            b["scheduled_date"] = json!(ds(now.date() + Duration::days(days)));
+        }
         let t = create_task(conn, &b, now)?;
         let id = t["id"].as_i64().unwrap();
         if rng.gen_ratio(2, 5) {
@@ -2282,6 +2350,7 @@ pub fn demo_generate(conn: &Connection, now: NaiveDateTime, count: i64) -> R<Val
         }
         kv_set(conn, "demo_seeded", "1")?;
     }
+    deal_scheduled(conn, now.date())?;
     let drawn = hand_draw(conn, now.date(), None, None, false)?;
     Ok(json!({"created": made.len(), "task_ids": made, "drawn": drawn["drawn"]}))
 }
@@ -2404,6 +2473,69 @@ mod tests {
         assert!(hand_draw(&c, now.date(), Some(vec![3]), None, false).is_err());
         complete_task(&c, 1, None, now).unwrap();
         assert_eq!(hand_draw(&c, now.date(), None, None, false).unwrap()["drawn"], json!([3]));
+    }
+
+    #[test]
+    fn deck_draws_one_past_the_hand_size() {
+        let c = conn();
+        let now = dt(2026, 12, 9, 10);
+        kv_set(&c, "hand_size", "2").unwrap();
+        for i in 0..25 {
+            create_task(&c, &json!({"title": format!("t{i}")}), now).unwrap();
+        }
+        hand_draw(&c, now.date(), None, None, false).unwrap();
+        for _ in 0..18 {
+            assert_eq!(hand_draw(&c, now.date(), None, None, true).unwrap()["drawn"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(hand_tasks(&c, now.date()).unwrap().len(), 20);
+        assert_eq!(deck(&c, now.date()).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn returned_cards_wait_in_a_pile_then_go_to_the_bottom() {
+        let c = conn();
+        let now = dt(2026, 12, 9, 10);
+        for t in ["a", "b", "c"] {
+            create_task(&c, &json!({"title": t}), now).unwrap();
+        }
+        hand_draw(&c, now.date(), None, Some(1), true).unwrap(); // a
+        hand_return(&c, now, 1).unwrap();
+        assert_eq!(returned_pile(&c).unwrap().len(), 1);
+        // the next draw is b, not a
+        assert_eq!(hand_draw(&c, now.date(), None, None, true).unwrap()["drawn"], json!([2]));
+        assert_eq!(deck(&c, now.date()).unwrap().len(), 1);
+        returned_to_deck(&c).unwrap();
+        assert!(returned_pile(&c).unwrap().is_empty());
+        let d: Vec<i64> = deck(&c, now.date()).unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert_eq!(d, [3, 1]); // a went to the bottom
+        // picking a card from the pile by hand takes it out of the pile
+        hand_return(&c, now, 2).unwrap();
+        hand_draw(&c, now.date(), Some(vec![2]), None, true).unwrap();
+        assert!(returned_pile(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scheduled_tasks_are_dealt_on_their_day_only() {
+        let c = conn();
+        let now = dt(2026, 12, 9, 10);
+        create_task(&c, &json!({"title": "today", "scheduled_date": "2026-12-09"}), now).unwrap();
+        create_task(&c, &json!({"title": "tomorrow", "scheduled_date": "2026-12-10"}), now).unwrap();
+        create_task(&c, &json!({"title": "anytime"}), now).unwrap();
+        let v = today_view(&c, now).unwrap();
+        let hand: Vec<_> = v["hand"].as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap().to_string()).collect();
+        assert_eq!(hand, ["today"]);
+        assert_eq!(v["deck_count"], 1); // tomorrow's is not in the deck
+        // returned today, it is not dealt again today
+        hand_return(&c, now, 1).unwrap();
+        returned_to_deck(&c).unwrap();
+        today_view(&c, now).unwrap();
+        assert!(hand_tasks(&c, now.date()).unwrap().is_empty());
+        // tomorrow both open scheduled tasks are dealt
+        let next = dt(2026, 12, 10, 9);
+        assert_eq!(today_view(&c, next).unwrap()["hand"].as_array().unwrap().len(), 2);
+        // moving one to a later day takes it out of the hand
+        patch_task(&c, 2, &json!({"scheduled_date": "2026-12-20"}), next).unwrap();
+        assert_eq!(hand_tasks(&c, next.date()).unwrap().len(), 1);
     }
 
     #[test]

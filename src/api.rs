@@ -156,7 +156,10 @@ async fn hand_draw(State(st): State<Shared>, body: Option<Json<Value>>) -> Res {
     ok(tx(&st, |c| svc::hand_draw(c, today(), ids, b["count"].as_i64(), b["force"].as_bool().unwrap_or(false)))?)
 }
 async fn hand_return(State(st): State<Shared>, Path(id): Path<i64>) -> Res {
-    ok(tx(&st, |c| svc::hand_return(c, today(), id))?)
+    ok(tx(&st, |c| svc::hand_return(c, now(), id))?)
+}
+async fn returned_to_deck(State(st): State<Shared>) -> Res {
+    ok(tx(&st, |c| svc::returned_to_deck(c))?)
 }
 
 async fn goals_list(State(st): State<Shared>) -> Res {
@@ -315,8 +318,9 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/queue/move", "Move one task (id, before_id | position=top)"),
     ("post", "/queue/reorder", "Set the order of the given ids to the top of the queue"),
     ("get", "/hand", "Today's hand"),
-    ("post", "/hand/draw", "Draw from the queue (count) or pick tasks (task_ids, force)"),
-    ("post", "/hand/{task_id}/return", "Return a card to the queue"),
+    ("post", "/hand/draw", "Draw from the deck (count; force=true draws count, default 1, past the hand size) or pick tasks (task_ids, force)"),
+    ("post", "/hand/{task_id}/return", "Return a card to the returned pile (out of the deck until the pile goes back)"),
+    ("post", "/returned/to-deck", "Shuffle the returned pile back into the bottom of the deck"),
     ("get", "/goals", "All goals with progress"),
     ("post", "/goals", "Create a goal"),
     ("post", "/goals/template", "Create a goal with optional baseline/final tests (anchored, only for number-based goals), checkpoints and tasks"),
@@ -405,6 +409,7 @@ fn routes(_st: Shared) -> Router<Shared> {
         .route("/hand", get(hand_get))
         .route("/hand/draw", post(hand_draw))
         .route("/hand/:id/return", post(hand_return))
+        .route("/returned/to-deck", post(returned_to_deck))
         .route("/goals", get(goals_list).post(goal_create))
         .route("/goals/template", post(goal_template))
         .route("/goals/:id", get(goal_get).patch(goal_patch))

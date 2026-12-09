@@ -649,7 +649,7 @@ fn run_action(conn: &Connection, action: &str, f: &HashMap<String, String>) -> s
             svc::hand_draw(conn, t, Some(vec![id_of(f, "id")?]), None, false)?;
         }
         "return" => {
-            svc::hand_return(conn, t, id_of(f, "id")?)?;
+            svc::hand_return(conn, n, id_of(f, "id")?)?;
         }
         "top" => {
             svc::queue_move(conn, id_of(f, "id")?, None, true)?;

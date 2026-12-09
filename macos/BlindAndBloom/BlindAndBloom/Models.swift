@@ -27,6 +27,9 @@ struct TaskItem: Codable, Identifiable, Hashable {
     var unlocked: Bool?
     var ready: Bool?
     var overdue: Bool?
+    /// Waiting in the returned pile, out of the deck.
+    var returned: Bool?
+    var returnedAt: String?
     var anchorEdge: String?
     /// steel, gold, glass, stone, lucky, wild, bonus, heat
     var enhancement: String?
@@ -227,6 +230,10 @@ struct TodayView: Codable {
     var score: Score
     var handSize: Int
     var hand: [TaskItem]
+    /// Cards that can be drawn from the deck (not in hand, not returned, not scheduled later).
+    var deckCount: Int?
+    /// The returned pile, oldest first.
+    var returned: [TaskItem]?
     var projects: [Project]
     var jokers: [Joker]
     var stats: Stats
@@ -389,6 +396,21 @@ enum Dates {
         let f = DateFormatter()
         f.dateFormat = (days > 0 && days < 7) ? "EEEE" : "d MMM"
         return f.string(from: d)
+    }
+
+    /// Monday-start weeks, whatever the system locale says.
+    static var calendar: Calendar {
+        var c = Calendar.current
+        c.firstWeekday = 2
+        return c
+    }
+
+    /// The next Monday after today.
+    static var nextMonday: Date {
+        let cal = calendar
+        let today = cal.startOfDay(for: Date())
+        let start = cal.dateInterval(of: .weekOfYear, for: today)?.start ?? today
+        return cal.date(byAdding: .day, value: 7, to: start) ?? today
     }
 
     static func weekday(_ s: String?) -> String {
