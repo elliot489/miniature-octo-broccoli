@@ -42,5 +42,17 @@
  {"id":"perfectionist","name":"Perfectionist","description":"x2 Mult on effort 3+ Health tasks","rarity":"rare","price":10,
   "cond":{"type":"all","value":[{"type":"area","value":"Health"},{"type":"effort_at_least","value":3}]},"effect":{"type":"x_mult","value":2}},
  {"id":"midas","name":"Midas","description":"x1.25 Mult on everything","rarity":"legendary","price":18,
-  "cond":{"type":"always"},"effect":{"type":"x_mult","value":1.25}}
+  "cond":{"type":"always"},"effect":{"type":"x_mult","value":1.25}},
+ {"id":"glass_cannon","name":"Glass Cannon","description":"x3 Mult on Glass cards (not once they shatter)","rarity":"uncommon","price":7,
+  "cond":{"type":"enhancement","value":"glass"},"effect":{"type":"x_mult","value":3}},
+ {"id":"kaleidoscope","name":"Kaleidoscope","description":"x2 Mult on any card wearing an edition","rarity":"uncommon","price":7,
+  "cond":{"type":"has_edition"},"effect":{"type":"x_mult","value":2}},
+ {"id":"rally","name":"Rally","description":"x0.25 Mult for each play already made today","rarity":"uncommon","price":7,
+  "cond":{"type":"always"},"effect":{"type":"x_mult_per_play","value":0.25}},
+ {"id":"hot_hand","name":"Hot Hand","description":"x0.5 Mult for each day of your blind streak","rarity":"rare","price":10,
+  "cond":{"type":"always"},"effect":{"type":"x_mult_per_streak","value":0.5}},
+ {"id":"ensemble","name":"Ensemble","description":"x0.5 Mult for each other joker you hold","rarity":"rare","price":10,
+  "cond":{"type":"always"},"effect":{"type":"x_mult_per_joker","value":0.5}},
+ {"id":"compound_interest","name":"Compound Interest","description":"x0.1 Mult for every blind you have ever beaten","rarity":"legendary","price":20,
+  "cond":{"type":"always"},"effect":{"type":"x_mult_per_blind","value":0.1}}
 ]

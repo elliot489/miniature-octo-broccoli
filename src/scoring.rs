@@ -40,6 +40,8 @@ pub struct PlayCtx {
     pub in_project: bool,
     /// this play finishes the last open step of a project
     pub final_step: bool,
+    /// blinds beaten, ever (for Compound Interest)
+    pub blinds_beaten: u32,
     pub card: CardMods,
 }
 
@@ -59,6 +61,10 @@ pub enum Cond {
     InProject,
     FinalStep,
     Weekend,
+    /// the card wears this enhancement (a shattered Glass card no longer counts as Glass)
+    Enhancement(String),
+    /// the card wears any edition
+    HasEdition,
     All(Vec<Cond>),
 }
 
@@ -68,6 +74,14 @@ pub enum Effect {
     Chips(f64),
     Mult(f64),
     XMult(f64),
+    /// x(1 + v per day of the current blind streak)
+    XMultPerStreak(f64),
+    /// x(1 + v per play already made today)
+    XMultPerPlay(f64),
+    /// x(1 + v per other joker held)
+    XMultPerJoker(f64),
+    /// x(1 + v per blind ever beaten)
+    XMultPerBlind(f64),
     Coins(i64),
 }
 
@@ -125,6 +139,10 @@ pub fn cond_met(c: &Cond, x: &PlayCtx) -> bool {
         Cond::InProject => x.in_project,
         Cond::FinalStep => x.final_step,
         Cond::Weekend => x.weekday >= 6,
+        Cond::Enhancement(e) => {
+            x.card.enhancement.as_deref().map_or(false, |h| h.eq_ignore_ascii_case(e)) && !(e == "glass" && x.card.overdue)
+        }
+        Cond::HasEdition => x.card.edition.is_some(),
         Cond::All(v) => v.iter().all(|c| cond_met(c, x)),
     }
 }
@@ -236,8 +254,24 @@ pub fn score_play(ctx: &PlayCtx, jokers: &[Joker]) -> PlayResult {
         }
     }
     if !stone {
+        let others = jokers.len().saturating_sub(1) as f64;
         for j in jokers {
-            if cond_met(&j.def.cond, ctx) {
+            // scaling xMult: (per-unit rate, units, what the units are)
+            let scaling = match &j.def.effect {
+                Effect::XMultPerStreak(v) => Some((*v, m.blind_streak as f64, "day streak")),
+                Effect::XMultPerPlay(v) => Some((*v, ctx.nth_today.saturating_sub(1) as f64, "plays today")),
+                Effect::XMultPerJoker(v) => Some((*v, others, "jokers")),
+                Effect::XMultPerBlind(v) => Some((*v, ctx.blinds_beaten as f64, "blinds beaten")),
+                _ => None,
+            };
+            if let Some((v, n, what)) = scaling {
+                let x = 1.0 + v * n;
+                // nothing to multiply yet: stay silent rather than show a x1
+                if x > 1.0 + 1e-9 && cond_met(&j.def.cond, ctx) {
+                    mult *= x;
+                    push(&j.id, &j.name, format!("x{} Mult ({} {what})", fmt_num(x), fmt_num(n)), chips, mult);
+                }
+            } else if cond_met(&j.def.cond, ctx) {
                 let label = match &j.def.effect {
                     Effect::Chips(v) => {
                         chips += v;
@@ -255,6 +289,7 @@ pub fn score_play(ctx: &PlayCtx, jokers: &[Joker]) -> PlayResult {
                         coins += v;
                         format!("+{} coin", v)
                     }
+                    _ => unreachable!("scaling effects handled above"),
                 };
                 push(&j.id, &j.name, label, chips, mult);
             }
@@ -388,6 +423,7 @@ mod tests {
             has_goal: false,
             in_project: false,
             final_step: false,
+            blinds_beaten: 0,
             card: CardMods::default(),
         }
     }
@@ -458,6 +494,59 @@ mod tests {
         assert_eq!(a.mult, 10.0);
         assert_eq!(b.mult, 6.0);
         assert!(a.score > b.score);
+    }
+
+    #[test]
+    fn scaling_xmult() {
+        let mut c = ctx();
+        c.card.blind_streak = 4;
+        c.nth_today = 6;
+        c.blinds_beaten = 20;
+        let r = score_play(&c, &[j("s", Cond::Always, Effect::XMultPerStreak(0.5))]);
+        assert_eq!(r.mult, 3.0);
+        assert_eq!(r.steps[0].label, "x3 Mult (4 day streak)");
+        assert_eq!(score_play(&c, &[j("p", Cond::Always, Effect::XMultPerPlay(0.25))]).mult, 2.25);
+        assert_eq!(score_play(&c, &[j("b", Cond::Always, Effect::XMultPerBlind(0.1))]).mult, 3.0);
+        let e = j("e", Cond::Always, Effect::XMultPerJoker(0.5));
+        let r = score_play(&c, &[e.clone(), j("a", Cond::FinalStep, Effect::Mult(1.0)), j("b", Cond::FinalStep, Effect::Mult(1.0))]);
+        assert_eq!(r.mult, 2.0);
+        // nothing to scale yet: no x1 step in the trace
+        let r = score_play(&ctx(), &[j("s", Cond::Always, Effect::XMultPerStreak(0.5))]);
+        assert_eq!(score_play(&ctx(), &[e]).steps.len(), 0);
+        assert_eq!((r.mult, r.steps.len()), (1.0, 0));
+    }
+
+    #[test]
+    fn wrapper_conditions_and_big_scores() {
+        let cannon = j("g", Cond::Enhancement("glass".into()), Effect::XMult(3.0));
+        assert_eq!(score_play(&with(Some("glass"), None), &[cannon.clone()]).mult, 6.0);
+        let mut late = with(Some("glass"), None);
+        late.card.overdue = true;
+        assert_eq!(score_play(&late, &[cannon]).mult, 1.0);
+        let kal = j("k", Cond::HasEdition, Effect::XMult(2.0));
+        assert_eq!(score_play(&with(None, Some("prism")), &[kal.clone()]).mult, 3.0);
+        assert_eq!(score_play(&ctx(), &[kal]).mult, 1.0);
+        // a stacked build reaches the billions without overflowing
+        let mut c = with(Some("glass"), Some("prism"));
+        c.effort = 5;
+        c.card.blind_streak = 20;
+        c.card.double_shift = true;
+        c.blinds_beaten = 100;
+        c.nth_today = 12;
+        let mut js: Vec<Joker> = vec![
+            j("a", Cond::Always, Effect::Mult(40.0)),
+            j("b", Cond::Enhancement("glass".into()), Effect::XMult(3.0)),
+            j("c", Cond::Always, Effect::XMultPerStreak(0.5)),
+            j("d", Cond::Always, Effect::XMultPerBlind(0.1)),
+            j("e", Cond::Always, Effect::XMultPerJoker(0.5)),
+            j("f", Cond::Always, Effect::XMultPerPlay(0.25)),
+            j("g", Cond::EffortAtLeast(5), Effect::XMult(2.0)),
+        ];
+        for k in js.iter_mut() {
+            k.edition = Some("prism".into());
+        }
+        let r = score_play(&c, &js);
+        assert!(r.score > 1_000_000_000, "{}", r.score);
     }
 
     #[test]

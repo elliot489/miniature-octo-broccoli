@@ -257,9 +257,7 @@ struct ScoreEquation: View {
         }
     }
 
-    func fmt(_ v: Double) -> String {
-        v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
-    }
+    func fmt(_ v: Double) -> String { Num.big(v) }
 
     func row(chips: Double, mult: Double, total: Int?) -> some View {
         HStack(spacing: 8) {

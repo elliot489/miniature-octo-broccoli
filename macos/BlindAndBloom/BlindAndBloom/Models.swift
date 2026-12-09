@@ -133,6 +133,9 @@ struct TraceStep: Codable, Hashable {
     var label: String
     var name: String
     var jokerId: String?
+
+    /// "x3 Mult", "Prism x1.5 Mult", "x7 Mult (12 day streak)"
+    var isXMult: Bool { label.range(of: #"(^|\s)x[\d.]+ Mult"#, options: .regularExpression) != nil }
 }
 
 struct Play: Codable, Identifiable, Hashable {
@@ -434,5 +437,19 @@ enum Num {
         while s.hasSuffix("0") { s.removeLast() }
         if s.hasSuffix(".") { s.removeLast() }
         return (n < 0 ? "-" : "") + s + "e" + String(e)
+    }
+
+    /// Chips and mult: one decimal below 1,000 (7.5), scientific from 1,000 up like scores.
+    static func big(_ v: Double) -> String {
+        guard v.isFinite else { return "∞" }
+        if abs(v) >= 1000 {
+            if abs(v) < 9e18 { return score(Int(v.rounded())) }
+            let e = Int(floor(log10(abs(v))))
+            var s = String(format: "%.3f", abs(v) / pow(10, Double(e)))
+            while s.hasSuffix("0") { s.removeLast() }
+            if s.hasSuffix(".") { s.removeLast() }
+            return (v < 0 ? "-" : "") + s + "e" + String(e)
+        }
+        return v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
     }
 }
