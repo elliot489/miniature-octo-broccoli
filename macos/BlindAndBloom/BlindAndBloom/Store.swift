@@ -255,7 +255,30 @@ final class AppStore {
         do { try await op() } catch { show(error) }
     }
 
-    var openHand: [TaskItem] { (today?.hand ?? []).filter { !$0.isDone } }
+    /// The player's own order for the hand, set by dragging. Cards not in it keep the server's
+    /// order after the ones that are.
+    var handOrder: [Int] = (UserDefaults.standard.array(forKey: "handOrder") as? [Int]) ?? [] {
+        didSet { UserDefaults.standard.set(handOrder, forKey: "handOrder") }
+    }
+    var openHand: [TaskItem] {
+        let cards = (today?.hand ?? []).filter { !$0.isDone }
+        let rank = Dictionary(handOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        return cards.enumerated()
+            .sorted { (rank[$0.element.id] ?? Int.max, $0.offset) < (rank[$1.element.id] ?? Int.max, $1.offset) }
+            .map(\.element)
+    }
+    /// The hand as laid out on the table: selected cards bunched on the left, then the rest.
+    var tableHand: [TaskItem] {
+        openHand.filter { selectedCards.contains($0.id) } + openHand.filter { !selectedCards.contains($0.id) }
+    }
+    /// Drag a card to a new place in the table layout.
+    func moveCard(_ id: Int, to index: Int) {
+        var ids = tableHand.map(\.id)
+        guard let from = ids.firstIndex(of: id) else { return }
+        ids.remove(at: from)
+        ids.insert(id, at: max(0, min(ids.count, index)))
+        handOrder = ids
+    }
     var queueCount: Int { queue.filter { $0.ready ?? true }.count }
     /// Cards left to draw: ready, not in hand, not in the returned pile.
     var deckCount: Int {
@@ -351,7 +374,7 @@ final class AppStore {
     }
 
     /// Selected cards that are still open, in hand order.
-    var selectedOpen: [TaskItem] { openHand.filter { selectedCards.contains($0.id) } }
+    var selectedOpen: [TaskItem] { tableHand.filter { selectedCards.contains($0.id) } }
 
     func selectAll() { selectedCards = Set(openHand.map(\.id)) }
 

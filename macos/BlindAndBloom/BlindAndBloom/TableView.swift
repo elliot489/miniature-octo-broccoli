@@ -90,64 +90,49 @@ struct HandFan: View {
         return (cardW, min(-12, fits), tilt, room)
     }
 
-    /// Distance from each card's left edge to the next one's. In a crowded hand a selected card
-    /// gets room for its whole face, so it never hides the strips of its neighbours, and the
-    /// unselected cards squeeze up to pay for it.
-    /// `maxTotal` is how far the hand may stretch (left edge of the first card to left edge of
-    /// the last) when selected cards need more room than the resting fan gives.
-    static func steps(selected: [Bool], cardW: CGFloat, spacing: CGFloat, maxTotal: CGFloat) -> [CGFloat] {
-        let n = selected.count
-        guard n > 1 else { return [] }
-        let base = cardW + spacing
-        let full = cardW * 1.04 + 8          // a selected card grows 8% from its bottom centre
-        guard full > base else { return Array(repeating: base, count: n - 1) }
-        let pad = cardW * 0.04 + 8           // clear of the card before a selected one
-        let isBig = (0..<n - 1).map { selected[$0] }
-        let padded = (0..<n - 1).map { !selected[$0] && selected[$0 + 1] }
-        let k = CGFloat(isBig.filter { $0 }.count)
-        let m = CGFloat(n - 1) - k
-        let pads = CGFloat(padded.filter { $0 }.count) * pad
-        // selected faces come first; unselected cards keep at least a sliver to hover
-        let total = min(max(base * CGFloat(n - 1), k * full + pads + m * base), max(base * CGFloat(n - 1), maxTotal))
-        let minStrip: CGFloat = 8
-        var big = full
-        var strip = m > 0 ? (total - k * big - pads) / m : 0
-        if m > 0 && strip < minStrip {
-            strip = min(base, minStrip)
-            big = k > 0 ? max(base, (total - m * strip - pads) / k) : big
-        }
-        if m > 0 { strip = min(strip, base) }
-        return (0..<n - 1).map { i in isBig[i] ? big : strip + (padded[i] ? pad : 0) }
-    }
+    @State private var dragging: Int?
+    @State private var dragX: CGFloat = 0
 
     var body: some View {
-        let cards = store.openHand
+        let cards = store.tableHand
         let n = cards.count
-        let (cardW, spacing, tilt, room) = Self.layout(n: n, width: width, maxCardHeight: maxCardHeight)
-        let steps = Self.steps(selected: cards.map { store.selectedCards.contains($0.id) }, cardW: cardW, spacing: spacing,
-                               maxTotal: room - cardW * 1.1)
+        let (cardW, spacing, tilt, _) = Self.layout(n: n, width: width, maxCardHeight: maxCardHeight)
+        let step = cardW + spacing
         let half = max(1, Double(n - 1) / 2)
         let drop = min(6, 48 / (half * half))
-        let crowded = spacing < -cardW * 0.4
-        HStack(spacing: 0) {
+        HStack(spacing: spacing) {
             ForEach(Array(cards.enumerated()), id: \.element.id) { i, task in
                 let off = Double(i) - Double(n - 1) / 2
                 let isSel = store.selectedCards.contains(task.id)
-                let lifted = isSel || hovered == task.id
+                let isDragged = dragging == task.id
+                let lifted = hovered == task.id || isDragged
                 PlayingCard(task: task, width: cardW, selected: isSel)
-                    // a picked card straightens and comes to the front so it can be read
-                    .scaleEffect(isSel && crowded ? 1.08 : 1, anchor: .bottom)
-                    .rotationEffect(.degrees(lifted && crowded ? 0 : off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
-                    .offset(y: CGFloat(off * off * drop))
-                    // each card owns the slot up to the next card's left edge and overflows it
-                    .frame(width: i < steps.count ? steps[i] : cardW, alignment: .leading)
-                    // hovering brings any card to the front, above the selected ones
-                    .zIndex(hovered == task.id ? 5000 : (isSel ? 1000 + Double(i) : Double(i)))
+                    // a hovered or dragged card straightens so it can be read
+                    .rotationEffect(.degrees(lifted ? 0 : off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
+                    .offset(x: isDragged ? dragX : 0, y: isDragged ? -20 : CGFloat(off * off * drop))
+                    // cards stack left to right, so every card's left strip stays clickable;
+                    // hovering brings one to the front to read it
+                    .zIndex(isDragged ? 9000 : (hovered == task.id ? 5000 : Double(i)))
                     .onHover { h in
                         withAnimation(.easeOut(duration: 0.12)) {
                             if h { hovered = task.id } else if hovered == task.id { hovered = nil }
                         }
                     }
+                    .gesture(
+                        DragGesture(minimumDistance: 6)
+                            .onChanged { v in
+                                dragging = task.id
+                                dragX = v.translation.width
+                            }
+                            .onEnded { v in
+                                let target = i + Int((v.translation.width / max(step, 8)).rounded())
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                    store.moveCard(task.id, to: target)
+                                    dragging = nil
+                                    dragX = 0
+                                }
+                            }
+                    )
                     .onTapGesture(count: 2) { Task { await store.play(task) } }
                     .onTapGesture {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { store.toggleSelected(task.id) }
@@ -156,6 +141,8 @@ struct HandFan: View {
                     .accessibilityAddTraits(isSel ? .isSelected : [])
                     .accessibilityAction { store.toggleSelected(task.id) }
                     .accessibilityAction(named: "Play card") { Task { await store.play(task) } }
+                    .accessibilityAction(named: "Move left") { store.moveCard(task.id, to: i - 1) }
+                    .accessibilityAction(named: "Move right") { store.moveCard(task.id, to: i + 1) }
                     .contextMenu {
                         Button("Play card") { Task { await store.play(task) } }
                         Button("Return to pile") { Task { await store.returnCard(task.id) } }
