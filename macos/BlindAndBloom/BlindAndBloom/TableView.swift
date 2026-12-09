@@ -90,14 +90,42 @@ struct HandFan: View {
         return (cardW, min(-12, fits), tilt)
     }
 
+    /// Distance from each card's left edge to the next one's. In a crowded hand a selected card
+    /// gets room for its whole face, so it never hides the strips of its neighbours, and the
+    /// unselected cards squeeze up to pay for it.
+    static func steps(selected: [Bool], cardW: CGFloat, spacing: CGFloat) -> [CGFloat] {
+        let n = selected.count
+        guard n > 1 else { return [] }
+        let base = cardW + spacing
+        let total = base * CGFloat(n - 1)
+        let full = cardW * 1.04 + 8          // a selected card grows 8% from its bottom centre
+        guard full > base else { return Array(repeating: base, count: n - 1) }
+        let pad = cardW * 0.04 + 8           // clear of the card before a selected one
+        let isBig = (0..<n - 1).map { selected[$0] }
+        let padded = (0..<n - 1).map { !selected[$0] && selected[$0 + 1] }
+        let k = CGFloat(isBig.filter { $0 }.count)
+        let m = CGFloat(n - 1) - k
+        let pads = CGFloat(padded.filter { $0 }.count) * pad
+        let minStrip: CGFloat = 14
+        var big = full
+        var strip = m > 0 ? (total - k * big - pads) / m : 0
+        if m > 0 && strip < minStrip {
+            strip = min(base, minStrip)
+            big = k > 0 ? max(base, (total - m * strip - pads) / k) : big
+        }
+        if m > 0 { strip = min(strip, base) }
+        return (0..<n - 1).map { i in isBig[i] ? big : strip + (padded[i] ? pad : 0) }
+    }
+
     var body: some View {
         let cards = store.openHand
         let n = cards.count
         let (cardW, spacing, tilt) = Self.layout(n: n, width: width, maxCardHeight: maxCardHeight)
+        let steps = Self.steps(selected: cards.map { store.selectedCards.contains($0.id) }, cardW: cardW, spacing: spacing)
         let half = max(1, Double(n - 1) / 2)
         let drop = min(6, 48 / (half * half))
         let crowded = spacing < -cardW * 0.4
-        HStack(spacing: spacing) {
+        HStack(spacing: 0) {
             ForEach(Array(cards.enumerated()), id: \.element.id) { i, task in
                 let off = Double(i) - Double(n - 1) / 2
                 let isSel = store.selectedCards.contains(task.id)
@@ -107,7 +135,10 @@ struct HandFan: View {
                     .scaleEffect(isSel && crowded ? 1.08 : 1, anchor: .bottom)
                     .rotationEffect(.degrees(lifted && crowded ? 0 : off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
                     .offset(y: CGFloat(off * off * drop))
-                    .zIndex(isSel ? 1000 + Double(i) : (hovered == task.id ? 500 : Double(i)))
+                    // each card owns the slot up to the next card's left edge and overflows it
+                    .frame(width: i < steps.count ? steps[i] : cardW, alignment: .leading)
+                    // hovering brings any card to the front, above the selected ones
+                    .zIndex(hovered == task.id ? 5000 : (isSel ? 1000 + Double(i) : Double(i)))
                     .onHover { h in
                         withAnimation(.easeOut(duration: 0.12)) {
                             if h { hovered = task.id } else if hovered == task.id { hovered = nil }
