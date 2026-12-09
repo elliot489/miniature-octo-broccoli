@@ -105,10 +105,11 @@ struct HandFan: View {
                 let off = Double(i) - Double(n - 1) / 2
                 let isSel = store.selectedCards.contains(task.id)
                 let isDragged = dragging == task.id
-                let lifted = hovered == task.id || isDragged
-                PlayingCard(task: task, width: cardW, selected: isSel)
-                    // a hovered or dragged card straightens so it can be read
-                    .rotationEffect(.degrees(lifted ? 0 : off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
+                // Hover only changes stacking, never the card's shape or place: moving a hovered
+                // card can slide it out from under the pointer, which ends the hover and
+                // flickers at the ends of the fan. Only a dragged card straightens.
+                PlayingCard(task: task, width: cardW, selected: isSel, liftOnHover: false)
+                    .rotationEffect(.degrees(isDragged ? 0 : off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
                     .offset(x: isDragged ? dragX : 0, y: isDragged ? -20 : CGFloat(off * off * drop))
                     // cards stack left to right, so every card's left strip stays clickable;
                     // hovering brings one to the front to read it
@@ -161,6 +162,8 @@ struct PlayingCard: View {
     var task: TaskItem
     var width: CGFloat = 212
     var selected = false
+    /// Rise a little under the pointer. Off in the fanned hand, where it would flicker.
+    var liftOnHover = true
     @State private var hover = false
 
     var subtitle: String? {
@@ -239,7 +242,7 @@ struct PlayingCard: View {
         // after .offset it would stay at the resting spot and catch clicks meant for the
         // cards below a lifted one
         .contentShape(RoundedRectangle(cornerRadius: 16 * s))
-        .offset(y: selected ? -34 : (hover ? -10 : 0))
+        .offset(y: selected ? -34 : (hover && liftOnHover ? -10 : 0))
         .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
         .accessibilityElement(children: .combine)
         .accessibilityHint("Click to select, double-click to play")
