@@ -262,7 +262,9 @@ struct PlayingCard: View {
         .frame(width: width, height: width * 1.38)
         .background(
             CardFace(enhancement: task.enhancement, radius: 16 * s)
-                .shadow(color: .black.opacity(0.45), radius: 18, y: 16)
+                // in the fan the shadow stays tight, so a card in front doesn't seem to
+                // spread over its neighbours
+                .shadow(color: .black.opacity(liftOnHover ? 0.45 : 0.35), radius: liftOnHover ? 18 : 8, y: liftOnHover ? 16 : 5)
         )
         .overlay(EditionOverlay(edition: task.edition == "ghost" ? nil : task.edition, radius: 16 * s))
         .colorInvertIf(task.edition == "ghost")
