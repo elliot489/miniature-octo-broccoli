@@ -75,7 +75,7 @@ struct HandFan: View {
     /// Card width, gap between neighbours (negative once they overlap) and tilt per card.
     /// Up to about seven cards sit side by side; past that they bunch up to stay on the table,
     /// and the fan flattens so twenty cards still fit.
-    static func layout(n: Int, width: CGFloat, maxCardHeight: CGFloat) -> (cardW: CGFloat, spacing: CGFloat, tilt: Double) {
+    static func layout(n: Int, width: CGFloat, maxCardHeight: CGFloat) -> (cardW: CGFloat, spacing: CGFloat, tilt: Double, room: CGFloat) {
         let half = max(1, Double(n - 1) / 2)
         let tilt = min(5.5, 16 / half)
         let byHeight = max(120, (maxCardHeight - 40) / 1.38)
@@ -85,19 +85,20 @@ struct HandFan: View {
         var room = max(320, width - 120 - 2 * swing(cardW))
         cardW = min(cardW, max(150, room / CGFloat(max(n, 1)) + 12))
         room = max(320, width - 120 - 2 * swing(cardW))
-        guard n > 1 else { return (cardW, 0, tilt) }
+        guard n > 1 else { return (cardW, 0, tilt, room) }
         let fits = (room - cardW) / CGFloat(n - 1) - cardW
-        return (cardW, min(-12, fits), tilt)
+        return (cardW, min(-12, fits), tilt, room)
     }
 
     /// Distance from each card's left edge to the next one's. In a crowded hand a selected card
     /// gets room for its whole face, so it never hides the strips of its neighbours, and the
     /// unselected cards squeeze up to pay for it.
-    static func steps(selected: [Bool], cardW: CGFloat, spacing: CGFloat) -> [CGFloat] {
+    /// `maxTotal` is how far the hand may stretch (left edge of the first card to left edge of
+    /// the last) when selected cards need more room than the resting fan gives.
+    static func steps(selected: [Bool], cardW: CGFloat, spacing: CGFloat, maxTotal: CGFloat) -> [CGFloat] {
         let n = selected.count
         guard n > 1 else { return [] }
         let base = cardW + spacing
-        let total = base * CGFloat(n - 1)
         let full = cardW * 1.04 + 8          // a selected card grows 8% from its bottom centre
         guard full > base else { return Array(repeating: base, count: n - 1) }
         let pad = cardW * 0.04 + 8           // clear of the card before a selected one
@@ -106,7 +107,9 @@ struct HandFan: View {
         let k = CGFloat(isBig.filter { $0 }.count)
         let m = CGFloat(n - 1) - k
         let pads = CGFloat(padded.filter { $0 }.count) * pad
-        let minStrip: CGFloat = 14
+        // selected faces come first; unselected cards keep at least a sliver to hover
+        let total = min(max(base * CGFloat(n - 1), k * full + pads + m * base), max(base * CGFloat(n - 1), maxTotal))
+        let minStrip: CGFloat = 8
         var big = full
         var strip = m > 0 ? (total - k * big - pads) / m : 0
         if m > 0 && strip < minStrip {
@@ -120,8 +123,9 @@ struct HandFan: View {
     var body: some View {
         let cards = store.openHand
         let n = cards.count
-        let (cardW, spacing, tilt) = Self.layout(n: n, width: width, maxCardHeight: maxCardHeight)
-        let steps = Self.steps(selected: cards.map { store.selectedCards.contains($0.id) }, cardW: cardW, spacing: spacing)
+        let (cardW, spacing, tilt, room) = Self.layout(n: n, width: width, maxCardHeight: maxCardHeight)
+        let steps = Self.steps(selected: cards.map { store.selectedCards.contains($0.id) }, cardW: cardW, spacing: spacing,
+                               maxTotal: room - cardW * 1.1)
         let half = max(1, Double(n - 1) / 2)
         let drop = min(6, 48 / (half * half))
         let crowded = spacing < -cardW * 0.4
@@ -244,9 +248,12 @@ struct PlayingCard: View {
             shape.strokeBorder(selected ? theme.accent : Color.black.opacity(0.06), lineWidth: selected ? 3 : 1)
         )
         .help(helpText)
+        // the click area is the card's face, set before the lift so it moves with the card;
+        // after .offset it would stay at the resting spot and catch clicks meant for the
+        // cards below a lifted one
+        .contentShape(RoundedRectangle(cornerRadius: 16 * s))
         .offset(y: selected ? -34 : (hover ? -10 : 0))
         .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
-        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityHint("Click to select, double-click to play")
     }
