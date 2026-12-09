@@ -112,8 +112,9 @@ struct HandFan: View {
                     .rotationEffect(.degrees(isDragged ? 0 : off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
                     .offset(x: isDragged ? dragX : 0, y: isDragged ? -20 : CGFloat(off * off * drop))
                     // cards stack left to right, so every card's left strip stays clickable;
-                    // hovering brings one to the front to read it
-                    .zIndex(isDragged ? 9000 : (hovered == task.id ? 5000 : Double(i)))
+                    // the hovered card is drawn again on top by the overlay below, which
+                    // takes no clicks, so it never blocks the card to its right
+                    .zIndex(isDragged ? 9000 : Double(i))
                     .onHover { h in
                         withAnimation(.easeOut(duration: 0.12)) {
                             if h { hovered = task.id } else if hovered == task.id { hovered = nil }
@@ -151,6 +152,18 @@ struct HandFan: View {
                         Divider()
                         Button("Drop") { Task { await store.drop(task) } }
                     }
+            }
+        }
+        .overlay {
+            // The hovered card, drawn in front so it can be read. Hit testing ignores it, so
+            // the pointer still reaches the strip of the card on its right.
+            if let h = hovered, dragging == nil, let i = cards.firstIndex(where: { $0.id == h }) {
+                let off = Double(i) - Double(n - 1) / 2
+                let hStackW = CGFloat(n) * cardW + CGFloat(max(0, n - 1)) * spacing
+                PlayingCard(task: cards[i], width: cardW, selected: store.selectedCards.contains(h), liftOnHover: false)
+                    .rotationEffect(.degrees(off * tilt), anchor: UnitPoint(x: 0.5, y: 1.2))
+                    .offset(x: CGFloat(i) * step + cardW / 2 - hStackW / 2, y: CGFloat(off * off * drop))
+                    .allowsHitTesting(false)
             }
         }
         .frame(height: cardW * 1.38 + 60 + CGFloat(half * half * drop) * 0.5)
