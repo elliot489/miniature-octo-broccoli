@@ -57,4 +57,4 @@ The Shop stocks 2 random packs each restock, next to the jokers. Sizes: Normal $
 ## Files
 - `overview-felt.png`, `overview-vice-nights.png`, `overview-vice-day.png`: everything on one sheet per theme
 - `themes-side-by-side.png`: a sample of jokers, wrappers and packs in all three themes
-- Generator: `python3 gen.py <out> <repo>` writes the SVGs, `python3 sheet.py <out> <repo>` + `node shot.js <out> 2` the overview sheets, and `python3 render_app.py && node render_app.js macos/BlindAndBloom/BlindAndBloom/Art` re-renders the app's per-theme PNGs.
+- Generator: `python3 gen.py <out> <repo>` writes the SVGs, `python3 sheet.py <out> <repo>` + `node shot.js <out> 2` the overview sheets, and `python3 render_app.py && node render_app.js macos/BlindAndBloom/Shared/Art` re-renders the app's per-theme PNGs.

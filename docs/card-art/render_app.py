@@ -5,7 +5,7 @@ sys.path.insert(0, HERE)
 import gen
 from gen import cls, ART, ICON, pack, PACKS, SIZE, CSS
 from sheet import TH, vars_, FONTS
-out = os.path.join(REPO, "macos/BlindAndBloom/BlindAndBloom/Art")
+out = os.path.join(REPO, "macos/BlindAndBloom/Shared/Art")
 jobs = []
 for t in TH:
     for jid in ART:

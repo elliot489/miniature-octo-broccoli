@@ -81,7 +81,7 @@ final class AppStore {
 
     init() {
         let d = UserDefaults.standard
-        let url = d.string(forKey: "baseURL") ?? "http://127.0.0.1:8787"
+        let url = d.string(forKey: "baseURL") ?? Platform.defaultServer
         let key = KeyStore.read() ?? ""
         baseURL = url
         apiKey = key

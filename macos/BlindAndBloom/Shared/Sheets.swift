@@ -22,7 +22,42 @@ struct SheetFrame<Content: View>: View {
         self.content = content()
     }
 
+    private func send() {
+        busy = true
+        Task {
+            if await submit() { dismiss() }
+            busy = false
+        }
+    }
+
     var body: some View {
+        #if os(iOS)
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                content
+                if let error {
+                    Text(error).font(.system(size: 13)).foregroundStyle(theme.multLight)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(theme.rail)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(primary, action: send)
+                        .disabled(!canSubmit || busy)
+                        // the sheet's ink colour would otherwise hide the disabled look
+                        .foregroundStyle(canSubmit && !busy ? theme.accent : theme.dim.opacity(0.5))
+                }
+            }
+        }
+        .foregroundStyle(theme.ink)
+        .tint(theme.accent)
+        .preferredColorScheme(theme.colorScheme)
+        #else
         VStack(alignment: .leading, spacing: 18) {
             Text(title).font(theme.heading(24))
             content
@@ -32,15 +67,9 @@ struct SheetFrame<Content: View>: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(primary) {
-                    busy = true
-                    Task {
-                        if await submit() { dismiss() }
-                        busy = false
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!canSubmit || busy)
+                Button(primary, action: send)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit || busy)
             }
         }
         .padding(28)
@@ -48,6 +77,76 @@ struct SheetFrame<Content: View>: View {
         .background(theme.rail)
         .foregroundStyle(theme.ink)
         .preferredColorScheme(theme.colorScheme)
+        #endif
+    }
+}
+
+/// The grouped form every sheet uses, on the table's colours. `lines` adds a one-per-line text
+/// box: under the form on the Mac, as its last section on the phone so it scrolls with the rest.
+struct SheetForm<Content: View>: View {
+    @Environment(\.theme) private var theme
+    var height: CGFloat?
+    var lines: (label: String, text: Binding<String>, height: CGFloat)?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        #if os(iOS)
+        Form {
+            Section { content }.listRowBackground(theme.secondary)
+            if let lines {
+                Section {
+                    TextEditor(text: lines.text).frame(height: lines.height).scrollContentBackground(.hidden)
+                } header: {
+                    Text(lines.label).textCase(nil).foregroundStyle(theme.dim)
+                }
+                .listRowBackground(theme.secondary)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .contentMargins(.top, 0, for: .scrollContent)
+        // the form brings its own side margins
+        .padding(.horizontal, -20)
+        #else
+        Form { content }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .frame(height: height)
+        if let lines {
+            Text(lines.label).font(.system(size: 13)).foregroundStyle(.secondary)
+            LinesEditor(text: lines.text, height: lines.height)
+        }
+        #endif
+    }
+}
+
+struct LinesEditor: View {
+    @Binding var text: String
+    var height: CGFloat
+    var body: some View {
+        TextEditor(text: $text)
+            .font(.system(size: 14))
+            .frame(height: height)
+            .scrollContentBackground(.hidden)
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+    }
+}
+
+/// A form text field that keeps its name visible. iOS shows only the prompt otherwise.
+struct NamedField: View {
+    var name: String
+    @Binding var text: String
+    var prompt: String
+    init(_ name: String, text: Binding<String>, prompt: String) { self.name = name; _text = text; self.prompt = prompt }
+
+    var body: some View {
+        #if os(iOS)
+        LabeledContent(name) {
+            TextField(name, text: $text, prompt: Text(prompt)).multilineTextAlignment(.trailing)
+        }
+        #else
+        TextField(name, text: $text, prompt: Text(prompt))
+        #endif
     }
 }
 
@@ -91,7 +190,7 @@ struct TaskEditSheet: View {
 
     var body: some View {
         SheetFrame(title: "Edit task", primary: "Save", canSubmit: !title.trimmingCharacters(in: .whitespaces).isEmpty, submit: save) {
-            Form {
+            SheetForm {
                 TextField("Title", text: $title)
                 LabeledContent("Effort") { EffortPips(effort: $effort) }
                 Stepper(sets > 1 ? "Done in \(sets) sets (each set is its own play)" : "One go (no sets)", value: $sets, in: 1...20)
@@ -104,8 +203,6 @@ struct TaskEditSheet: View {
                 }
                 TextField("Notes", text: $notes, axis: .vertical).lineLimit(2...5)
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
         }
         .onAppear {
             title = task.title; effort = task.effort; area = task.area ?? ""
@@ -148,12 +245,7 @@ struct SplitSheet: View {
         }) {
             Text("One subtask per line. The subtasks take this task's place in the queue.")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
-            TextEditor(text: $text)
-                .font(.system(size: 14))
-                .frame(height: 140)
-                .scrollContentBackground(.hidden)
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+            LinesEditor(text: $text, height: 140)
         }
     }
 }
@@ -177,23 +269,13 @@ struct ProjectSheet: View {
             error = await store.createProject(title: title, area: area, due: due, inOrder: inOrder, effort: effort, steps: stepTitles)
             return error == nil
         }) {
-            Form {
+            SheetForm(height: 230, lines: ("Steps, one per line", $steps, 120)) {
                 TextField("Title", text: $title, prompt: Text("SR-1042 printer fleet"))
                 AreaPicker(area: $area)
                 OptionalDate(label: "Due date", date: $due)
                 Toggle("Work the steps in order", isOn: $inOrder)
                 LabeledContent("Effort per step") { EffortPips(effort: $effort) }
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .frame(height: 230)
-            Text("Steps, one per line").font(.system(size: 13)).foregroundStyle(.secondary)
-            TextEditor(text: $steps)
-                .font(.system(size: 14))
-                .frame(height: 120)
-                .scrollContentBackground(.hidden)
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
         }
     }
 }
@@ -227,7 +309,8 @@ struct GoalSheet: View {
             error = await store.createGoal(title: title, weeks: weeks, area: area, metric: m, tests: tests, tasks: taskTitles, habit: h)
             return error == nil
         }) {
-            Form {
+            SheetForm(height: 190 + (numberBased ? 140 : 0) + (habit ? 120 : 0),
+                      lines: ("Tasks, one per line (optional)", $tasks, 90)) {
                 TextField("Title", text: $title, prompt: Text(habit ? "Run twice a week" : "Get promoted"))
                 Stepper("\(weeks) weeks", value: $weeks, in: 1...52)
                 AreaPicker(area: $area)
@@ -243,22 +326,12 @@ struct GoalSheet: View {
                 }
                 Toggle("Track a number", isOn: $numberBased.animation())
                 if numberBased {
-                    TextField("Measure", text: $metric, prompt: Text("max pull-ups"))
-                    TextField("Unit", text: $unit, prompt: Text("reps"))
-                    TextField("Target", text: $target, prompt: Text("12"))
+                    NamedField("Measure", text: $metric, prompt: "max pull-ups")
+                    NamedField("Unit", text: $unit, prompt: "reps")
+                    NamedField("Target", text: $target, prompt: "12").numberEntry()
                     Toggle("Baseline test on day one, final test on the last day", isOn: $tests)
                 }
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .frame(height: 190 + (numberBased ? 140 : 0) + (habit ? 120 : 0))
-            Text("Tasks, one per line (optional)").font(.system(size: 13)).foregroundStyle(.secondary)
-            TextEditor(text: $tasks)
-                .font(.system(size: 14))
-                .frame(height: 90)
-                .scrollContentBackground(.hidden)
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
         }
     }
 }
@@ -274,12 +347,10 @@ struct GoalDatesSheet: View {
             await store.patchGoal(goal.id, ["start_date": Dates.string(start), "end_date": Dates.string(end)])
             return true
         }) {
-            Form {
+            SheetForm {
                 DatePicker("Start", selection: $start, displayedComponents: .date)
                 DatePicker("End", selection: $end, displayedComponents: .date)
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
             Text("Tests and tasks anchored to the goal's dates move with them.")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
         }
@@ -302,12 +373,10 @@ struct LogMeasurementSheet: View {
             await store.logMeasurement(goal.id, value: v, label: label)
             return true
         }) {
-            Form {
-                TextField(goal.metricUnit ?? "Value", text: $value)
-                TextField("Note", text: $label, prompt: Text("optional"))
+            SheetForm {
+                TextField(goal.metricUnit ?? "Value", text: $value).numberEntry()
+                NamedField("Note", text: $label, prompt: "optional")
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
         }
     }
 }
@@ -331,6 +400,7 @@ struct MeasureSheet: View {
                 .foregroundStyle(.secondary)
             TextField(goal?.metricUnit ?? "Value", text: $value)
                 .textFieldStyle(.roundedBorder)
+                .numberEntry()
                 .font(.system(size: 18))
         }
     }

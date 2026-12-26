@@ -1,37 +1,53 @@
 import SwiftUI
+#if canImport(AppKit)
 import AppKit
+typealias PlatformImage = NSImage
+#else
+import UIKit
+typealias PlatformImage = UIImage
+#endif
 
 /// Pre-rendered card art (Art/*.png), one copy per theme so the colours match the table.
 /// Made from the SVG concepts by docs/card-art/render_app.py.
 enum Art {
-    private static var cache: [String: NSImage] = [:]
+    private static var cache: [String: PlatformImage] = [:]
 
-    static func image(_ name: String) -> NSImage? {
+    static func image(_ name: String) -> PlatformImage? {
         if let i = cache[name] { return i }
         let url = Bundle.main.url(forResource: name, withExtension: "png")
             ?? Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Art")
-        guard let url, let img = NSImage(contentsOf: url) else { return nil }
+        guard let url, let img = PlatformImage(contentsOfFile: url.path) else { return nil }
         cache[name] = img
         return img
     }
 
-    static func joker(_ id: String, _ theme: Theme) -> NSImage? { image("jk-\(id)-\(theme.id.rawValue)") }
-    static func icon(_ key: String, _ theme: Theme) -> NSImage? { image("ic-\(key)-\(theme.id.rawValue)") }
-    static func pack(_ kind: String, _ size: String, _ theme: Theme) -> NSImage? { image("pk-\(kind)-\(size)-\(theme.id.rawValue)") }
+    static func joker(_ id: String, _ theme: Theme) -> PlatformImage? { image("jk-\(id)-\(theme.id.rawValue)") }
+    static func icon(_ key: String, _ theme: Theme) -> PlatformImage? { image("ic-\(key)-\(theme.id.rawValue)") }
+    static func pack(_ kind: String, _ size: String, _ theme: Theme) -> PlatformImage? { image("pk-\(kind)-\(size)-\(theme.id.rawValue)") }
 
     /// Area pages in Almanac packs reuse the matching area joker's picture.
-    static func area(_ name: String, _ theme: Theme) -> NSImage? {
+    static func area(_ name: String, _ theme: Theme) -> PlatformImage? {
         let map = ["health": "iron_body", "focus": "deep_focus", "home": "homebody",
                    "learning": "scholar", "work": "hustler", "social": "social_butterfly"]
         return joker(map[name.lowercased()] ?? "goal_getter", theme)
     }
 }
 
+extension Image {
+    init(platformImage: PlatformImage) {
+        #if canImport(AppKit)
+        self.init(nsImage: platformImage)
+        #else
+        self.init(uiImage: platformImage)
+        #endif
+    }
+}
+
 struct ArtImage: View {
-    var image: NSImage?
+    var image: PlatformImage?
     var body: some View {
         if let image {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+            Image(platformImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
         } else {
             Color.clear
         }

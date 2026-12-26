@@ -1,6 +1,7 @@
 import Foundation
 import Security
 
+#if os(macOS)
 /// Stores the API key in a private file under Application Support (mode 0600).
 ///
 /// It used to live in the login keychain, but the app is signed ad hoc, so every rebuild has a new
@@ -67,3 +68,34 @@ private enum LegacyKeychain {
         return String(data: d, encoding: .utf8)
     }
 }
+#else
+
+/// On iPhone the API key lives in the keychain, on this device only. Apps there keep a stable
+/// signing identity, so none of the Mac's re-prompting applies.
+enum KeyStore {
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "BlindAndBloom.api-key",
+        kSecAttrAccount as String: "api-key",
+    ]
+
+    static func read() -> String? {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func write(_ value: String) {
+        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        SecItemDelete(query as CFDictionary)
+        guard !value.isEmpty else { return }
+        var q = query
+        q[kSecValueData as String] = Data(value.utf8)
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(q as CFDictionary, nil)
+    }
+}
+#endif
