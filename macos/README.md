@@ -27,3 +27,23 @@ The Neon Drive set (80s synthwave): a soft pluck when you pick a card, a deal wh
 ## Fonts
 
 Fraunces (Felt numbers and headings), Anton (Vice numbers) and DM Sans (Vice headings) are bundled as static instances under the SIL Open Font License; see `macos/BlindAndBloom/Licenses`. Body text uses the system font.
+
+## iPhone app
+
+The `BlindAndBloomPhone` target in the same Xcode project (iOS 17+) follows the "Felt Table on a phone" mockup. It shares everything that isn't layout with the Mac app:
+
+- `BlindAndBloom/Shared/`: models, API client, store, themes, sounds, fonts, card art, cards, sheets and shop parts. Both targets compile it. `Platform.swift` holds the few differences.
+- `BlindAndBloom/BlindAndBloom/`: Mac-only windows and layout.
+- `BlindAndBloom/BlindAndBloomPhone/`: iPhone-only layout (tab bar, Table, Plan, Shop, You).
+
+Tap a card to pick it, hold it to read it full size or move it, tap the deck to draw, and use + to add a task. In Plan, tap a task to edit it, swipe right to draw it, swipe left to drop it.
+
+**Simulator:** pick the `BlindAndBloomPhone` scheme and press Run. The simulator reaches the server at `http://127.0.0.1:8787`.
+
+**A real iPhone:** pick your team under Signing & Capabilities, then run it on the phone. The server only listens on the Mac's localhost, and its web pages have no login, so don't bind it to the network. With Tailscale on both devices, share only the API, which needs a key:
+
+```bash
+tailscale serve --bg --set-path /api/v1 http://127.0.0.1:8787/api/v1
+```
+
+Then enter `https://<your-mac>.<your-tailnet>.ts.net` and a key made with `balatro-todo key create --name iphone --scope write`. The phone keeps the key in its keychain. The Mac has to be awake with the server running.

@@ -5,7 +5,7 @@ import gen
 from gen import *
 
 OUT, REPO = sys.argv[1], sys.argv[2]
-FONTS = os.path.join(REPO, "macos/BlindAndBloom/BlindAndBloom/Fonts")
+FONTS = os.path.join(REPO, "macos/BlindAndBloom/Shared/Fonts")
 
 TH = {
  "felt": dict(name="Felt", t1="#1f5a45", t2="#0f3328", ink="#efe8d6", dim="#a9bfb3",
